@@ -2,7 +2,32 @@
 
 Updated: 2026-12-12.
 
-## Latest Update: Model Routing + Deep Research (2026-12-13)
+## Latest Update: Hybrid PDF Search, Thread Summaries, Semantic Answer Cache (2026-12-13)
+
+- `rag_store.py`: retrieval = BM25 (in-memory from saved chunks) + FAISS vector -> RRF ->
+  cross-encoder rerank (`RAG_RERANKER`, lazy, warmed on upload, falls back to the fused order
+  and stops retrying if it cannot load). `retrieve()` returns `search` (stages that ran). Results
+  are in relevance order now (previously page order). No index format change.
+- `conversation_summary.py` + `summarizer` node after `output_guard`: rolling summary in state
+  `conversation_summary = {text, upto (message id), turns}`; `chat_node` sends only messages after
+  `upto`, plus the summary as a SystemMessage marked as background data. The fast model writes it;
+  failures are logged and retried next turn. Checkpointed messages are never deleted.
+- `semantic_cache.py` + `answer_cache` node (input_guard -> answer_cache -> output_guard | chat_node):
+  per-user (and memory-mode) in-process cache, MiniLM cosine >= 0.93, numbers and negation must
+  match, 12 h TTL. Stored from `output_guard` only for eligible questions (no live/volatile
+  words, no follow-up words with history, no PDF, no research, not redacted), turns with only
+  stable tools, and unmodified answers. Stored in a background thread. Config `answer_cache`
+  (Settings toggle) disables it per request. Frontend label `♻️ Cached answer · N% match`.
+- `chat_node`: Groq `tool_use_failed` (model called an unbound tool) retries once with every
+  allowed tool; after the tool budget it retries once with a text-only instruction.
+- Tests: `test_rag_summary_cache.py` (18). Full suite 110 OK with `myenv` Python (system Python
+  lacks `langgraph-checkpoint-sqlite`).
+- Live check (real Groq, MiniLM, cross-encoder): exact code `SAA-C03` found via
+  `vector+keyword+rerank`; rerank ~1 s after a one-time ~24 s model download; repeat question
+  answered from cache in 0.2 s at 0.994 similarity, a stock question not cached; a summary kept
+  name/destination/budget from early turns.
+
+## Earlier Update: Model Routing + Deep Research (2026-12-13)
 
 - `model_router.py`: local heuristic picks fast (gpt-oss-20b) or smart (gpt-oss-120b) per turn;
   configurable `model_mode` (auto/fast/smart) from the Settings UI. `ModelWithBackup` gives

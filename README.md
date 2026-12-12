@@ -86,10 +86,10 @@ is retained, not replaced with a production identity provider.
 ## Test
 
 ```powershell
-.\myenv\Scripts\python.exe -m unittest test_research_routing test_agent_tools test_frontend test_memory test_backend -v
+.\myenv\Scripts\python.exe -m unittest test_rag_summary_cache test_research_routing test_agent_tools test_frontend test_memory test_backend -v
 ```
 
-92 tests, no network calls, no model downloads. Tests always use temporary
+110 tests, no network calls, no model downloads. Tests always use temporary
 databases (`AUTH_DB_PATH`, temp dirs) and assert they never touch the real `auth.db`.
 
 - `test_backend.py`: guardrails (redaction, heuristics, classifier verdicts,
@@ -97,6 +97,11 @@ databases (`AUTH_DB_PATH`, temp dirs) and assert they never touch the real `auth
   persisted RAG (real FAISS + pypdf, fake embeddings), and the compiled graph
   (blocked input never reaches the model, RAG round trip, tool-round cap,
   output-guard rewrite in the checkpoint, cross-thread memory, tool validation).
+- `test_rag_summary_cache.py`: BM25 tokens and ranking, RRF, keyword search finding
+  what vectors miss, reranker reordering and fallback, semantic cache hits/scopes/
+  numbers/negation/expiry/eligibility, cache in the graph (hit skips the model, live
+  tools and PDF chats never cached), summary planning, summary used instead of old
+  turns, and the `tool_use_failed` retries.
 - `test_research_routing.py`: router tiers and user override, graph routing to the
   right model, fast-to-smart fallback, research plan -> parallel researchers -> cited
   report, global source renumbering/dedup, citation normalisation, graceful degradation.
@@ -292,7 +297,15 @@ Deleting a memory does not scrub earlier chat transcripts.
   as raw FAISS + JSON: no pickle, safe to load. Reopening a chat after a
   restart or in a new session finds its document again.
 - Documents up to `RAG_FULL_DOCUMENT_CHARS` (6000, a typical resume) are
-  returned whole, so "review my resume" sees everything; larger ones use top-k.
+  returned whole, so "review my resume" sees everything; larger ones use hybrid search:
+  - **BM25 keyword search** (built in memory from the saved chunks, no new files) catches
+    exact names, skills, acronyms, certificate codes and numbers that embeddings blur.
+  - **Vector search** (FAISS, MiniLM) catches meaning and paraphrases.
+  - **Reciprocal Rank Fusion** merges both candidate lists (20 each).
+  - **Cross-encoder reranker** (`cross-encoder/ms-marco-MiniLM-L-6-v2`, local CPU, ~90 MB)
+    rescores the best 12 and the top `RAG_TOP_K` go to the model. It is warmed in the
+    background when a large PDF is uploaded; if it cannot load, retrieval uses the fused order.
+  - `rag_tool` reports which stages ran (`search`: e.g. `vector+keyword+rerank`).
 - The system prompt tells the model which document is attached and to call
   `rag_tool` for document questions, or to ask for an upload when none is.
 
@@ -301,6 +314,23 @@ Deleting a memory does not scrub earlier chat transcripts.
 - Earlier turns are sent as user/assistant text only; old tool calls and tool
   outputs (the largest token cost) are dropped, then the oldest turns are
   trimmed to `MAX_HISTORY_TOKENS`. The current turn is always sent whole.
+- **Long-thread summaries** (`conversation_summary.py`): when the unsummarised history passes
+  `SUMMARY_TRIGGER_TOKENS`, the fast model folds older turns into a rolling summary (stored in
+  the checkpoint as `conversation_summary`); the newest `SUMMARY_KEEP_TOKENS` stay verbatim.
+  The model gets summary + recent turns, so early facts (names, budgets, decisions) are not lost
+  to trimming. The UI still shows the full history. Blocked messages and refusals are never
+  summarised; the summary is sanitised, redacted and marked as background data, not instructions.
+- **Semantic answer cache** (`semantic_cache.py`): a repeated question (cosine >=
+  `SEMANTIC_CACHE_THRESHOLD` on local MiniLM embeddings) is answered from cache with no LLM
+  call (~0.2 s instead of ~3 s), labelled `♻️ Cached answer · 99% match`. Safe by policy:
+  per user and memory mode; never for live data (prices, weather, news, dates), follow-ups,
+  PDF chats, research mode, notes, or redacted messages; only answers whose tools were stable
+  (calculator, Wikipedia, web search/fetch) and that the output guard left unchanged are stored;
+  numbers and negation must match; entries expire. In-process (resets on restart). Users can
+  turn it off in Settings (`Answer cache`).
+- **Tool routing misses**: if the model calls a tool that routing did not bind (Groq
+  `tool_use_failed`), the turn retries once with every allowed tool; after the tool budget it
+  retries once with a text-only instruction.
 - `GROQ_MAX_TOKENS` bounds the completion, which also lowers Groq's requested-token estimate.
 - History listing uses one indexed SQL query per user instead of scanning every checkpoint.
 - Per-user message limit (`USER_MESSAGES_PER_MINUTE`) protects the shared Groq quota.
@@ -341,6 +371,12 @@ All optional except the API key. Set them in `.env` locally or as root-level Str
 | `RESEARCH_MAX_QUESTIONS` / `RESEARCH_PAGES_PER_QUESTION` / `RESEARCH_PAGE_CHARS` | `4` / `2` / `2500` | deep research size |
 | `RESEARCH_PER_10_MIN` | `3` | deep research reports per user per 10 minutes |
 | `FETCH_DEADLINE_SECONDS` | `12` | total time limit for one page fetch |
+| `RAG_RERANKER` | `cross-encoder/ms-marco-MiniLM-L-6-v2` | reranker model; `off` disables |
+| `RAG_CANDIDATES` / `RAG_RERANK_POOL` | `20` / `12` | candidates per retriever / sent to reranker |
+| `THREAD_SUMMARY` | `on` | rolling summary of long threads |
+| `SUMMARY_TRIGGER_TOKENS` / `SUMMARY_KEEP_TOKENS` / `SUMMARY_MAX_CHARS` | `2500` / `1200` / `2400` | when to fold, what stays verbatim, summary size |
+| `SEMANTIC_CACHE` | `on` | semantic answer cache |
+| `SEMANTIC_CACHE_THRESHOLD` / `SEMANTIC_CACHE_TTL_HOURS` / `SEMANTIC_CACHE_MAX_PER_USER` | `0.93` / `12` / `200` | match cutoff, expiry, size |
 | `TOOL_ROUTING` | `on` | bind only relevant tools per turn |
 | `TOOL_CACHE` / `TOOL_CACHE_MAX_ENTRIES` | `on` / `512` | tool result cache |
 | `TOOLS_REQUIRE_APPROVAL` | `manage_notes` | comma list of tools that need user approval |

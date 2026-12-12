@@ -513,6 +513,7 @@ def build_config(thread_id: str) -> dict[str, Any]:
             "memory_enabled": st.session_state.get("memory_enabled", False) is True,
             "model_mode": str(st.session_state.get("model_mode") or "Auto").lower(),
             "research_mode": st.session_state.get("research_mode") is True,
+            "answer_cache": st.session_state.get("answer_cache", True) is not False,
         },
         "metadata": {"thread_id": thread_id}, "run_name": "chat_turn",
     }
@@ -600,6 +601,9 @@ def model_label(message: AIMessage) -> str:
     meta = message.response_metadata or {}
     if meta.get("research"):
         return "🔬 Deep research"
+    if meta.get("model_tier") == "cache":
+        similarity = (meta.get("semantic_cache") or {}).get("similarity")
+        return "♻️ Cached answer" + (f" · {round(float(similarity) * 100)}% match" if similarity else "")
     name = str(meta.get("model_name") or "").split("/")[-1]
     tier = meta.get("model_tier")
     if not tier and not name:
@@ -690,6 +694,9 @@ def render_sidebar(user: dict[str, Any]) -> None:
             st.segmented_control("Model", ["Auto", "Fast", "Smart"], default="Auto", key="model_mode",
                                  help="Auto sends simple messages to gpt-oss-20b (fast) and reasoning, writing, "
                                       "code and document work to gpt-oss-120b (smart).")
+            st.toggle("Answer cache", value=True, key="answer_cache",
+                      help="Reuse earlier answers to the same stable question (never for live data, "
+                           "follow-ups or PDF chats). Turn off to always get a fresh answer.")
             st.number_input("Temperature", value=0.7, disabled=True)
             st.number_input("Retrieved chunks", value=4, disabled=True)
             st.toggle("Timing details", key="show_timings")
@@ -811,7 +818,7 @@ class PdfRejected(Exception):
 
 GUARD_NODES = {"input_guard", "output_guard"}
 # Nodes whose internal model tokens must never be shown as answer text.
-SILENT_NODES = GUARD_NODES | {"memory_writer", "research_planner", "researcher"}
+SILENT_NODES = GUARD_NODES | {"memory_writer", "research_planner", "researcher", "answer_cache", "summarizer"}
 
 
 def memory_notice_from_events(events: list[Any]) -> str:
@@ -890,6 +897,16 @@ def stream_answer(user_input: str, thread_id: str, *, resume: bool = False, comm
                         for message in update.get("messages", []):
                             if isinstance(message, AIMessage):
                                 guard.update(replaced=message.content)
+                        continue
+                    if node == "answer_cache":
+                        for message in update.get("messages", []):
+                            if isinstance(message, AIMessage) and message.content:
+                                model_info["label"] = model_label(message)
+                                status.update(label="Answered from cache")
+                                answer_parts.append(message.content)
+                                yield message.content
+                        continue
+                    if node == "summarizer":
                         continue
                     if node == "research_planner":
                         plan = update.get("research_plan") or {}
