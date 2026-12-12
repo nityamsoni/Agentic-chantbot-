@@ -17,7 +17,26 @@ import streamlit as st
 from groq import RateLimitError
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langgraph.store.memory import InMemoryStore
-from user_memory import list_memories, list_episodes, edit_memory, delete_memory, clear_memories
+
+
+def _refresh_stale_modules() -> None:
+    """Streamlit Cloud redeploys re-run this script but keep previously imported
+    helper modules. If an old user_memory is loaded, reload the helpers (and drop
+    the cached backend) so new code is used without a manual reboot."""
+    import importlib
+    import sys
+
+    loaded = sys.modules.get("user_memory")
+    if loaded is None or hasattr(loaded, "list_episodes"):
+        return
+    for name in ("guardrails", "rag_store", "user_memory", "langchain_backend"):
+        if name in sys.modules:
+            importlib.reload(sys.modules[name])
+    st.cache_resource.clear()
+
+
+_refresh_stale_modules()
+from user_memory import list_memories, list_episodes, edit_memory, delete_memory, clear_memories  # noqa: E402
 
 APP_TITLE = "Agentic RAG Chatbot"
 APP_SUBTITLE = "Long-Term Memory"
