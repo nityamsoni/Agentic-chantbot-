@@ -2,7 +2,22 @@
 
 Updated: 2026-12-12.
 
-## Latest Update: Agentic Tools, Approval Interrupts, Routing, Caching (2026-12-13)
+## Latest Update: Model Routing + Deep Research (2026-12-13)
+
+- `model_router.py`: local heuristic picks fast (gpt-oss-20b) or smart (gpt-oss-120b) per turn;
+  configurable `model_mode` (auto/fast/smart) from the Settings UI. `ModelWithBackup` gives
+  fast->smart (any error) and smart->fast (rate limit). Do NOT use `Runnable.with_fallbacks` in the
+  graph: it breaks LangSmith run tracking ("No indexed run ID"). Fast model has max_retries=0.
+- `deep_research.py` + graph nodes research_planner -> researcher (Send, parallel) -> research_writer
+  -> output_guard, triggered by configurable `research_mode`. State: research_plan, research_notes
+  (reducer `merge_notes`: None resets). Report message carries response_metadata["research"].
+- Fixes found live: DDG throttling (retry/backoff, staggered researchers), relative DDG redirect URLs
+  filtered, local [S#] tags renumbered/stripped, gpt-oss 【n】 citations normalised, Markdown list
+  renumbering avoided (- **[n]**), fetch total deadline.
+- Frontend: Deep research toggle, Auto/Fast/Smart control, model badge, live research steps,
+  per-user research limit. Tests: 92 passing. Live verified: routing tiers, 3 research reports.
+
+## Earlier Update: Agentic Tools, Approval Interrupts, Routing, Caching (2026-12-13)
 
 - New `agent_tools.py`: web_search, news_search, fetch_url (SSRF-safe), safe AST calculator,
   get_stock_price (Yahoo chart API + chart artifact, Alpha Vantage fallback), currency_convert,

@@ -86,10 +86,10 @@ is retained, not replaced with a production identity provider.
 ## Test
 
 ```powershell
-.\myenv\Scripts\python.exe -m unittest test_agent_tools test_frontend test_memory test_backend -v
+.\myenv\Scripts\python.exe -m unittest test_research_routing test_agent_tools test_frontend test_memory test_backend -v
 ```
 
-84 tests, no network calls, no model downloads. Tests always use temporary
+92 tests, no network calls, no model downloads. Tests always use temporary
 databases (`AUTH_DB_PATH`, temp dirs) and assert they never touch the real `auth.db`.
 
 - `test_backend.py`: guardrails (redaction, heuristics, classifier verdicts,
@@ -97,6 +97,9 @@ databases (`AUTH_DB_PATH`, temp dirs) and assert they never touch the real `auth
   persisted RAG (real FAISS + pypdf, fake embeddings), and the compiled graph
   (blocked input never reaches the model, RAG round trip, tool-round cap,
   output-guard rewrite in the checkpoint, cross-thread memory, tool validation).
+- `test_research_routing.py`: router tiers and user override, graph routing to the
+  right model, fast-to-smart fallback, research plan -> parallel researchers -> cited
+  report, global source renumbering/dedup, citation normalisation, graceful degradation.
 - `test_agent_tools.py`: safe calculator (code / huge-number rejection), SSRF
   blocking, HTML extraction, argument validation, date maths, cache hits and
   never-cached errors, tool routing, parallel calls, tool-gate rejections, and
@@ -125,6 +128,8 @@ START -> input_guard --blocked--> END
 | --- | --- |
 | `streamlit_frontend_resumechat_feature.py` | UI, auth, rate limits, streaming, memory sidebar |
 | `langchain_backend.py` | prompt, tool gate, routing per turn, context trimming, graph, checkpointer |
+| `model_router.py` | picks fast (20b) or smart (120b) model per turn, no LLM call |
+| `deep_research.py` | deep research: planner, parallel researchers, cited report writer |
 | `agent_tools.py` | agent tools, result cache, SSRF-safe fetch, routing rules, approval policy |
 | `guardrails.py` | input / retrieval / output rails |
 | `rag_store.py` | PDF parsing, persisted per-thread FAISS indexes |
@@ -132,6 +137,41 @@ START -> input_guard --blocked--> END
 
 Importing `langchain_backend` has no side effects; the model, checkpointer and
 memory store are created on first access of `chatbot` / `memory_store`.
+
+## Model Routing
+
+Every turn is classified locally (zero tokens, ~0 ms) by `model_router.classify`:
+
+- **Fast - `openai/gpt-oss-20b`**: greetings, short factual lookups, single-tool asks
+  (weather, prices, conversions, time).
+- **Smart - `openai/gpt-oss-120b`**: reasoning and writing words (explain, compare, plan,
+  write, review...), code, long or multi-part messages, and questions about the attached PDF.
+
+The two models have separate Groq quotas, so routing roughly doubles usable throughput.
+Fallbacks: fast -> smart on any failure (e.g. `tool_use_failed`, rate limit; the fast model has
+no retries so it hands over at once); smart -> fast on rate limits. Users can force
+**Auto / Fast / Smart** in Settings. Each answer shows a badge such as `⚡ Fast · gpt-oss-20b`.
+
+## Deep Research
+
+Turn on **🔬 Deep research** above the chat. The graph then runs:
+
+```text
+input_guard -> research_planner (120b, JSON plan of 2-4 sub-questions)
+            -> researcher x N in parallel (Send): web_search -> read top 2 pages (SSRF-safe,
+               sanitised) -> 20b extracts cited notes [S#]
+            -> research_writer (120b, streamed): report from notes only
+            -> output_guard -> END
+```
+
+- Sources are renumbered globally, deduplicated by URL and appended deterministically,
+  so the report can't invent links. Only cited sources are listed.
+- Token-frugal: pages are trimmed to `RESEARCH_PAGE_CHARS` before extraction and the writer
+  sees compact notes, not pages. A typical report takes about 20-30 s and about 8-10k tokens split
+  across both models.
+- Robust: searches are staggered and retried, empty searches retry with the question text,
+  failed extraction falls back to search snippets, and a failed plan uses the request as one question.
+- Limited to `RESEARCH_PER_10_MIN` reports per user (default 3).
 
 ## Agentic Tools
 
@@ -296,6 +336,11 @@ All optional except the API key. Set them in `.env` locally or as root-level Str
 | `GUARDRAILS_SAFETY_FALLBACK_MODEL` | `openai/gpt-oss-20b` | used when the safety model is rate-limited |
 | `GUARDRAILS_PROMPT_GUARD_THRESHOLD` | `0.9` | injection score cutoff |
 | `GUARDRAILS_MAX_INPUT_CHARS` | `6000` | message length cap |
+| `GROQ_FAST_MODEL` | `openai/gpt-oss-20b` | fast tier model (empty = no routing) |
+| `MODEL_ROUTING` | `on` | `off` sends every turn to `GROQ_MODEL` |
+| `RESEARCH_MAX_QUESTIONS` / `RESEARCH_PAGES_PER_QUESTION` / `RESEARCH_PAGE_CHARS` | `4` / `2` / `2500` | deep research size |
+| `RESEARCH_PER_10_MIN` | `3` | deep research reports per user per 10 minutes |
+| `FETCH_DEADLINE_SECONDS` | `12` | total time limit for one page fetch |
 | `TOOL_ROUTING` | `on` | bind only relevant tools per turn |
 | `TOOL_CACHE` / `TOOL_CACHE_MAX_ENTRIES` | `on` / `512` | tool result cache |
 | `TOOLS_REQUIRE_APPROVAL` | `manage_notes` | comma list of tools that need user approval |
