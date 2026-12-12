@@ -2,7 +2,24 @@
 
 Updated: 2026-12-12.
 
-## Latest Update: Guardrails, RAG/Memory Fixes, Production Hardening
+## Latest Update: Automatic Cross-Thread Memory, Guardrail Test Script
+
+- Memory is now automatic: graph forks after input_guard into chat_node and
+  memory_writer (parallel, no added latency). memory_writer uses
+  user_memory.MemoryExtractor (openai/gpt-oss-20b, JSON mode) to learn profile
+  facts, forget on user intent, and record a per-thread topic
+  (namespace ("episodes", user_id)). Recall injects facts + 5 recent other-thread
+  topics. Extractor output is validated and grounded in the user's words.
+  MEMORY_AUTO=false restores explicit save_memory-tool mode.
+- Frontend: memory_writer tokens are silenced (SILENT_NODES); toast
+  "Remembered: ... · Forgot: ..."; sidebar lists recent topics.
+- Guardrails: classifiers see "the value" instead of [REDACTED X] markers
+  (Prompt Guard false positive); safety falls back to openai/gpt-oss-20b when
+  safeguard is rate-limited (2000 TPM is easy to exhaust).
+- guardrail_check.py: red-team PASS/FAIL table against real classifiers.
+- 68 tests pass. Live run and AppTest of the real script verified with scratch DBs.
+
+## Previous Update: Guardrails, RAG/Memory Fixes, Production Hardening
 
 User asked to add security guardrails (NeMo if efficient), fix flaky RAG and
 memory, and make the app production grade. README sections Architecture,

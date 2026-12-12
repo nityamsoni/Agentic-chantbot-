@@ -17,7 +17,7 @@ import streamlit as st
 from groq import RateLimitError
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langgraph.store.memory import InMemoryStore
-from user_memory import list_memories, edit_memory, delete_memory, clear_memories
+from user_memory import list_memories, list_episodes, edit_memory, delete_memory, clear_memories
 
 APP_TITLE = "Agentic RAG Chatbot"
 APP_SUBTITLE = "Long-Term Memory"
@@ -407,7 +407,9 @@ def render_memory(user: dict[str, Any]) -> None:
     with st.expander("Memory"):
         st.toggle("Enable memory", key="memory_enabled", disabled=not bool(user.get("memory_user_id")),
                   on_change=save_memory_preference,
-                  help="Say 'remember ...' in chat to save a fact. Saved facts are shared across your conversations.")
+                  help="Learns stable facts you share about yourself (role, skills, goals, preferences) and "
+                       "what each chat was about. Shared across all your conversations. Say 'forget ...' or "
+                       "delete below. Passwords, IDs, payment and health details are never stored.")
         if not user.get("memory_user_id"):
             st.caption("Sign out and sign in again to enable memory.")
             return
@@ -418,7 +420,8 @@ def render_memory(user: dict[str, Any]) -> None:
         try:
             memories = list_memories(store, config)
             if not memories:
-                st.caption("No saved memories")
+                st.caption("No saved memories yet. Tell me about yourself, e.g. 'I'm a data analyst "
+                           "aiming for a data engineer role'.")
             for memory in memories:
                 version = hashlib.sha256(memory["fact"].encode()).hexdigest()[:12]
                 with st.form(f"memory_{user['memory_user_id']}_{memory['key']}_{version}"):
@@ -434,9 +437,13 @@ def render_memory(user: dict[str, Any]) -> None:
                     delete_memory(store, config, memory["key"])
                     st.session_state.memory_notice = "Memory deleted"
                     st.rerun()
+            episodes = list_episodes(store, config, exclude_current=False, limit=8)
+            if episodes:
+                st.caption("Earlier conversations")
+                st.markdown("\n".join(f"- {e['topic']}" for e in episodes))
             confirmed = st.checkbox("Confirm clear all memories", key="confirm_clear_memories")
             if st.button("Clear all memories", icon=":material/delete_sweep:",
-                         disabled=not confirmed or not memories):
+                         disabled=not confirmed or not (memories or episodes)):
                 clear_memories(store, config)
                 st.session_state.memory_notice = "All memories cleared"
                 st.rerun()
@@ -487,6 +494,21 @@ class PdfRejected(Exception):
 
 
 GUARD_NODES = {"input_guard", "output_guard"}
+# Nodes whose internal model tokens must never be shown as answer text.
+SILENT_NODES = GUARD_NODES | {"memory_writer"}
+
+
+def memory_notice_from_events(events: list[Any]) -> str:
+    """Short toast text describing what auto memory learned or forgot this turn."""
+    events = [e for e in events if isinstance(e, dict)]
+    saved = [str(e.get("fact", "")) for e in events if e.get("op") == "saved"]
+    forgot = [str(e.get("fact", "")) for e in events if e.get("op") == "forgot"]
+    parts = []
+    if saved:
+        parts.append("Remembered: " + "; ".join(saved[:3]) + (f" (+{len(saved) - 3})" if len(saved) > 3 else ""))
+    if forgot:
+        parts.append("Forgot: " + "; ".join(forgot[:3]))
+    return " · ".join(parts)
 
 
 def stream_answer(user_input: str, thread_id: str, *, resume: bool = False) -> dict[str, Any]:
@@ -527,6 +549,15 @@ def stream_answer(user_input: str, thread_id: str, *, resume: bool = False) -> d
                             if isinstance(message, AIMessage):
                                 guard.update(replaced=message.content)
                         continue
+                    if node == "memory_writer":
+                        events = update.get("memory_events") or []
+                        notice = memory_notice_from_events(events)
+                        if notice:
+                            memory_saved = True
+                            st.session_state.memory_notice = notice
+                        elif any(isinstance(e, dict) and e.get("op") == "topic" for e in events):
+                            memory_saved = True  # refresh sidebar topics
+                        continue
                     for message in update.get("messages", []):
                         if isinstance(message, AIMessage) and message.tool_calls:
                             names = ", ".join(call["name"] for call in message.tool_calls)
@@ -555,7 +586,7 @@ def stream_answer(user_input: str, thread_id: str, *, resume: bool = False) -> d
             else:
                 message, metadata = event
                 node = metadata.get("langgraph_node") if isinstance(metadata, dict) else None
-                if node in GUARD_NODES:
+                if node in SILENT_NODES:
                     continue
                 if isinstance(message, AIMessage) and isinstance(message.content, str) and message.content:
                     if first_token is None:

@@ -51,6 +51,8 @@ class GuardSettings:
     prompt_guard_model: str = "meta-llama/llama-prompt-guard-2-86m"
     prompt_guard_threshold: float = 0.9
     safety_model: str = "openai/gpt-oss-safeguard-20b"
+    # Used when the safety model is rate-limited or unavailable (separate Groq quota).
+    safety_fallback_model: str = "openai/gpt-oss-20b"
     # gated: call the safety model only when a local risk lexicon matches (its quota is small);
     # always: every message; off: never.
     safety_mode: str = "gated"
@@ -65,6 +67,7 @@ class GuardSettings:
             prompt_guard_model=os.getenv("GUARDRAILS_PROMPT_GUARD_MODEL", cls.prompt_guard_model).strip(),
             prompt_guard_threshold=float(os.getenv("GUARDRAILS_PROMPT_GUARD_THRESHOLD", "0.9")),
             safety_model=os.getenv("GUARDRAILS_SAFETY_MODEL", cls.safety_model).strip(),
+            safety_fallback_model=os.getenv("GUARDRAILS_SAFETY_FALLBACK_MODEL", cls.safety_fallback_model).strip(),
             safety_mode=os.getenv("GUARDRAILS_SAFETY_MODE", "gated").strip().lower(),
             fail_closed=os.getenv("GUARDRAILS_FAIL_MODE", "open").strip().lower() == "closed",
             timeout_seconds=float(os.getenv("GUARDRAILS_TIMEOUT_SECONDS", "6")),
@@ -111,6 +114,7 @@ _INJECTION_PATTERNS = [
     r"^\s*(?:system|developer)\s*:\s*\S",
 ]
 _INJECTION = re.compile("|".join(f"(?:{p})" for p in _INJECTION_PATTERNS), re.IGNORECASE | re.MULTILINE)
+_REDACTION_MARKER = re.compile(r"\[REDACTED [A-Z_]+\]")
 _ROLE_TOKENS = re.compile(r"<\|[^|>]{1,40}\|>|\[/?INST\]|<</?SYS>>", re.IGNORECASE)
 
 
@@ -272,9 +276,18 @@ class Guardrails:
             return self._remote_failed(model, error)
 
     def _safety(self, text: str) -> Optional[tuple[bool, str]]:
-        model = self.settings.safety_model
+        verdict = self._safety_with(self.settings.safety_model, text)
+        if verdict is None or verdict[1] == "unverified":
+            fallback = self._safety_with(self.settings.safety_fallback_model, text)
+            if fallback is not None and fallback[1] != "unverified":
+                return fallback
+        if verdict is None and self.settings.fail_closed and self.settings.safety_model:
+            return True, "unverified"
+        return verdict
+
+    def _safety_with(self, model: str, text: str) -> Optional[tuple[bool, str]]:
         if not self._available(model):
-            return True if self.settings.fail_closed and model else None
+            return None
         client = self._get_client()
         if client is None:
             return None
@@ -326,10 +339,13 @@ class Guardrails:
             return GuardDecision(False, text, "This message looks like an attempt to override the assistant's "
                                  "instructions, so it was not processed. Rephrase your request.",
                                  "prompt_injection", redactions)
-        injection = self._pool.submit(self._prompt_guard, text)
+        # Classifiers see a neutral word instead of "[REDACTED X]" markers, which
+        # Prompt Guard otherwise reads as injected control text in short messages.
+        probe = _REDACTION_MARKER.sub("the value", text)
+        injection = self._pool.submit(self._prompt_guard, probe)
         mode = self.settings.safety_mode
-        run_safety = mode == "always" or (mode == "gated" and bool(_RISK_HINTS.search(text)))
-        safety = self._pool.submit(self._safety, text) if run_safety else None
+        run_safety = mode == "always" or (mode == "gated" and bool(_RISK_HINTS.search(probe)))
+        safety = self._pool.submit(self._safety, probe) if run_safety else None
         try:
             injection_verdict = injection.result(timeout=self.settings.timeout_seconds + 1)
         except Exception:  # noqa: BLE001

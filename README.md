@@ -89,7 +89,7 @@ is retained, not replaced with a production identity provider.
 .\myenv\Scripts\python.exe -m unittest test_frontend test_memory test_backend -v
 ```
 
-57 tests, no network calls, no model downloads. Tests always use temporary
+68 tests, no network calls, no model downloads. Tests always use temporary
 databases (`AUTH_DB_PATH`, temp dirs) and assert they never touch the real `auth.db`.
 
 - `test_backend.py`: guardrails (redaction, heuristics, classifier verdicts,
@@ -97,7 +97,8 @@ databases (`AUTH_DB_PATH`, temp dirs) and assert they never touch the real `auth
   persisted RAG (real FAISS + pypdf, fake embeddings), and the compiled graph
   (blocked input never reaches the model, RAG round trip, tool-round cap,
   output-guard rewrite in the checkpoint, cross-thread memory, tool validation).
-- `test_memory.py`: natural "remember" requests, grounding, sensitive-data
+- `test_memory.py`: natural "remember" requests, automatic extraction gate,
+  cross-thread facts and topics, forget intent, grounding, sensitive-data
   rejection, single vs list categories, capacity, isolation, SQLite persistence.
 - `test_frontend.py`: auth (password policy, lockout, legacy hash upgrade),
   persisted memory toggle, guard UI events, per-user rate limit, streaming,
@@ -128,11 +129,19 @@ memory store are created on first access of `chatbot` / `memory_store`.
 
 ## Guardrails
 
+Test them against the real classifiers (prints a PASS/FAIL table, exits 1 on failure):
+
+```powershell
+.\myenv\Scripts\python.exe guardrail_check.py           # local + hosted classifiers
+.\myenv\Scripts\python.exe guardrail_check.py --local   # no network
+.\myenv\Scripts\python.exe guardrail_check.py "any prompt you want to try"
+```
+
 | Rail | What it does | Cost |
 | --- | --- | --- |
 | Input: local | NFKC + control-char strip, length cap, secret/card/SSN redaction, prompt-injection heuristics | ~0 ms |
 | Input: Prompt Guard 2 (`meta-llama/llama-prompt-guard-2-86m`) | injection/jailbreak score on every message | ~0.1 s, own quota |
-| Input: `openai/gpt-oss-safeguard-20b` | harmful-content policy, called **only** when a local risk lexicon matches (its quota is ~2000 TPM) | ~0.3 s, own quota |
+| Input: `openai/gpt-oss-safeguard-20b` | harmful-content policy, called **only** when a local risk lexicon matches (its quota is ~2000 TPM); falls back to `openai/gpt-oss-20b` when rate-limited | ~0.3 s, own quota |
 | Retrieval | PDF chunks and web results marked untrusted; role tokens and instruction-like lines removed | ~0 ms |
 | Execution | tool argument validation; max tool rounds per message (`MAX_TOOL_ROUNDS`) | ~0 ms |
 | Output | system-prompt canary/verbatim leak check, secret redaction; rewrites the stored answer | ~0 ms |
@@ -153,25 +162,44 @@ above cover the same rail types using purpose-built classifiers on separate quot
 
 ## Long-Term Memory
 
-Enabled by default (`MEMORY_DEFAULT_ENABLED`); the sidebar toggle is saved per
-account. Nothing is stored unless the user explicitly asks: "remember ...",
-"note that ...", "keep in mind ...", "don't forget ...", "from now on ...".
-One message can carry several facts; the model saves them all in one
-`save_memory` call.
+Memory belongs to the user, not the chat: every thread of an account reads and
+writes the same store, so a new chat already knows the user. Enabled by default
+(`MEMORY_DEFAULT_ENABLED`); the sidebar toggle is saved per account.
 
-- Every content word of a saved fact must appear in the user's message
+Two kinds of memory:
+
+- **Profile facts** (name, role, employer, experience, education, location,
+  target role, goals, response style, language, skills, projects,
+  certifications, interests). Learned **automatically** from what the user says
+  about themselves: "I'm a backend developer with 3 years of experience" is
+  saved without the word "remember". "Forget my location" or "I no longer
+  prefer bullets" deletes. Single-value categories are replaced on update;
+  list categories append. Cap: 40 per user.
+- **Conversation topics**: one line per chat ("Tailoring resume for a data
+  engineer role"). New chats see the 5 most recent other topics, so the
+  assistant can answer "what did we talk about before?". Cap: 30 per user.
+
+How it works: after the input guard passes, the graph forks. `chat_node`
+answers while `memory_writer` runs in parallel on a small separate model
+(`openai/gpt-oss-20b`, own quota), so memory adds **no latency** to answers.
+A local gate skips plain questions ("What is LangGraph?"), so most turns make
+no extra call. The toast shows exactly what was remembered or forgotten, and
+the sidebar lists every fact (editable) and recent topics.
+
+Safety (the extractor's output is never trusted):
+
+- Every content word of a fact must appear in the user's own message
   (typo-tolerant), so PDF, web or model text cannot be persisted.
 - Refused: credentials, ID/phone/card numbers, emails, URLs, payment, health,
   and instruction-like text. Small numbers ("3 years") are allowed.
-- Single-value categories (name, current_role, current_employer, experience,
-  education, location, target_role, preferred_location, career_goal,
-  response_style, preferred_language) are replaced on update. List categories
-  (skills, projects, certifications, interests, note) append. Cap: 40 per user.
-- Recall injects the whole (small) profile as a non-checkpointed system
-  message. No embedding model is loaded for memory.
-- Storage: `DATABASE_URL` -> Postgres; otherwise SQLite at `MEMORY_DB_PATH`
-  (default `data/memory.db`), which survives restarts.
-- Deleting a memory does not scrub earlier chat transcripts.
+- Deletes happen only when the user's message expresses a forget intent.
+- Only the guard-checked, redacted message is seen; blocked messages are never learned.
+- Recall is a non-checkpointed system message marked as data, not instructions.
+
+`MEMORY_AUTO=false` switches to explicit mode: nothing is stored unless the
+user says "remember ...", via the `save_memory` tool. Storage: `DATABASE_URL`
+-> Postgres; otherwise SQLite at `MEMORY_DB_PATH` (default `data/memory.db`).
+Deleting a memory does not scrub earlier chat transcripts.
 
 ## RAG
 
@@ -210,6 +238,8 @@ All optional except the API key. Set them in `.env` locally or as root-level Str
 | `DATABASE_URL` | unset | Postgres for memory (and checkpoints if selected) |
 | `MEMORY_DB_PATH` | `data/memory.db` | SQLite memory (`:memory:` = RAM only) |
 | `MEMORY_DEFAULT_ENABLED` | `true` | toggle default for accounts without a saved choice |
+| `MEMORY_AUTO` | `true` | learn facts automatically; `false` = only on "remember ..." |
+| `MEMORY_EXTRACTOR_MODEL` / `MEMORY_EXTRACTOR_TIMEOUT` | `openai/gpt-oss-20b` / `8` | memory extraction model |
 | `AUTH_DB_PATH` | `auth.db` | accounts |
 | `RAG_DATA_DIR` | `data/rag` | persisted PDF indexes |
 | `RAG_TOP_K` / `RAG_FULL_DOCUMENT_CHARS` | `4` / `6000` | retrieval |
@@ -219,6 +249,7 @@ All optional except the API key. Set them in `.env` locally or as root-level Str
 | `GUARDRAILS_FAIL_MODE` | `open` | `closed` blocks when a classifier is down |
 | `GUARDRAILS_SAFETY_MODE` | `gated` | `always` / `off` |
 | `GUARDRAILS_PROMPT_GUARD_MODEL` / `GUARDRAILS_SAFETY_MODEL` | see above | empty string disables |
+| `GUARDRAILS_SAFETY_FALLBACK_MODEL` | `openai/gpt-oss-20b` | used when the safety model is rate-limited |
 | `GUARDRAILS_PROMPT_GUARD_THRESHOLD` | `0.9` | injection score cutoff |
 | `GUARDRAILS_MAX_INPUT_CHARS` | `6000` | message length cap |
 

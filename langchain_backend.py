@@ -3,6 +3,7 @@
 Graph:  START -> input_guard -(blocked)-> END
                              -> chat_node <-> tools
                                 chat_node -> output_guard -> END
+                             -> memory_writer -> END   (parallel branch, auto memory)
 
 Importing this module has no side effects. The model, checkpointer and memory
 store are created on first access of ``chatbot``, ``memory_store`` or
@@ -45,7 +46,7 @@ except ModuleNotFoundError:  # pragma: no cover - dependency is in requirements.
 from guardrails import Guardrails, get_guardrails
 from rag_store import RagStore
 from user_memory import (
-    MAX_MEMORY_SAVES_PER_TURN, MemoryCategory, create_memory_store, recall_messages,
+    MAX_MEMORY_SAVES_PER_TURN, MemoryCategory, MemoryExtractor, create_memory_store, recall_messages,
     save_user_fact, saves_in_current_turn,
 )
 
@@ -333,6 +334,7 @@ def select_context(messages: list[BaseMessage], max_tokens: int) -> list[BaseMes
 class WorkflowState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
     guard_blocked: NotRequired[bool]
+    memory_events: NotRequired[list[dict[str, Any]]]
 
 
 BLOCKED_PLACEHOLDER = "[Message withheld by guardrails]"
@@ -340,12 +342,18 @@ BLOCKED_PLACEHOLDER = "[Message withheld by guardrails]"
 
 def build_graph(model: Any, *, checkpointer: Any = None, store: Optional[BaseStore] = None,
                 rails: Optional[Guardrails] = None, rag_store: Optional[RagStore] = None,
-                settings: Settings = SETTINGS) -> Any:
-    """Compile the chat graph around any chat model that supports ``bind_tools``."""
+                settings: Settings = SETTINGS, memory_extractor: Optional[MemoryExtractor] = None) -> Any:
+    """Compile the chat graph around any chat model that supports ``bind_tools``.
+
+    With ``memory_extractor`` (auto memory), facts are learned in a branch that runs
+    in parallel with the chat model and the model gets no memory tool. Without it,
+    the model saves facts through the ``save_memory`` tool on explicit requests.
+    """
     rails = rails or guard()
+    auto_memory = memory_extractor is not None
     documents = rag_store or rag
     llm_with_tools = model.bind_tools(TOOLS)
-    llm_with_memory = model.bind_tools([*TOOLS, save_memory])
+    llm_with_memory = llm_with_tools if auto_memory else model.bind_tools([*TOOLS, save_memory])
 
     def input_guard(state: WorkflowState) -> dict:
         messages = state.get("messages", [])
@@ -375,7 +383,7 @@ def build_graph(model: Any, *, checkpointer: Any = None, store: Optional[BaseSto
         memory_on = settings_cfg.get("memory_enabled") is True and store is not None
         if memory_on:
             try:
-                context = recall_messages(store, config, context)
+                context = recall_messages(store, config, context, auto=auto_memory)
             except Exception as error:  # noqa: BLE001 - memory must never break a turn
                 logger.warning("memory_recall_failed error_type=%s", type(error).__name__)
                 memory_on = False
@@ -393,8 +401,24 @@ def build_graph(model: Any, *, checkpointer: Any = None, store: Optional[BaseSto
                                  "Please narrow the question and try again.", id=response.id)
         return {"messages": [response]}
 
-    def route_after_input(state: WorkflowState) -> str:
-        return END if state.get("guard_blocked") else "chat_node"
+    def memory_writer(state: WorkflowState, config: RunnableConfig, *, store: Optional[BaseStore] = None) -> dict:
+        """Learn from the (already guard-checked, redacted) user message. Never fails the turn."""
+        last = next((m for m in reversed(state["messages"]) if isinstance(m, HumanMessage)), None)
+        if store is None or last is None or memory_extractor is None:
+            return {"memory_events": []}
+        try:
+            events = memory_extractor.process(store, config, _text(last))
+        except Exception as error:  # noqa: BLE001
+            logger.warning("memory_writer_failed error_type=%s", type(error).__name__)
+            events = []
+        return {"memory_events": events}
+
+    def route_after_input(state: WorkflowState, config: RunnableConfig) -> Any:
+        if state.get("guard_blocked"):
+            return END
+        if auto_memory and config.get("configurable", {}).get("memory_enabled") is True:
+            return ["chat_node", "memory_writer"]
+        return "chat_node"
 
     def route_after_chat(state: WorkflowState) -> str:
         last = state["messages"][-1]
@@ -416,8 +440,10 @@ def build_graph(model: Any, *, checkpointer: Any = None, store: Optional[BaseSto
     builder.add_node("chat_node", chat_node)
     builder.add_node("tools", ToolNode([*TOOLS, save_memory], handle_tool_errors=True))
     builder.add_node("output_guard", output_guard)
+    builder.add_node("memory_writer", memory_writer)
     builder.add_edge(START, "input_guard")
-    builder.add_conditional_edges("input_guard", route_after_input, ["chat_node", END])
+    builder.add_conditional_edges("input_guard", route_after_input, ["chat_node", "memory_writer", END])
+    builder.add_edge("memory_writer", END)
     builder.add_conditional_edges("chat_node", route_after_chat, ["tools", "output_guard"])
     builder.add_edge("tools", "chat_node")
     builder.add_edge("output_guard", END)
@@ -479,9 +505,11 @@ def _ensure_runtime() -> dict[str, Any]:
         if not _runtime:
             checkpointer, connection = create_checkpointer()
             store = create_memory_store()
+            model = create_model()
             _runtime.update(
                 checkpointer=checkpointer, conn=connection, memory_store=store,
-                chatbot=build_graph(create_model(), checkpointer=checkpointer, store=store),
+                chatbot=build_graph(model, checkpointer=checkpointer, store=store,
+                                    memory_extractor=MemoryExtractor.from_env()),
             )
         return _runtime
 
