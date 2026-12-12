@@ -12,6 +12,10 @@ Agent behaviour:
   parallel cap) and human approval via ``interrupt()`` for tools that change user data.
 - Approved calls run in parallel in one ``tools`` step (``Send`` with a list of tool calls).
 - Tool results are cached (agent_tools.CACHE) and capped before they reach the model.
+- Model routing: each turn goes to the fast (20b) or smart (120b) model (model_router); each
+  falls back to the other on failure.
+- Deep research (configurable research_mode): input_guard -> research_planner -> researcher x N
+  (parallel Send) -> research_writer -> output_guard (deep_research.py).
 
 Importing this module has no side effects. The model, checkpointer and memory
 store are created on first access of ``chatbot``, ``memory_store`` or
@@ -58,7 +62,11 @@ from agent_tools import (
     TOOL_CALL_LIMITS, calculator, call_signature, describe_call, fetch_url, get_stock_price, needs_approval,
     route_tools, web_search,
 )
+from deep_research import (
+    ResearchSettings, as_report_message, make_plan, merge_notes, research_question, write_report,
+)
 from guardrails import Guardrails, get_guardrails
+from model_router import choose_tier
 from rag_store import RagStore
 from user_memory import (
     MAX_MEMORY_SAVES_PER_TURN, MemoryCategory, MemoryExtractor, create_memory_store, recall_messages,
@@ -103,6 +111,7 @@ TRACING_ENABLED = configure_tracing()
 @dataclass(frozen=True)
 class Settings:
     model: str = "openai/gpt-oss-120b"
+    fast_model: str = "openai/gpt-oss-20b"
     temperature: float = 0.7
     max_tokens: int = 2500
     reasoning_effort: str = ""
@@ -113,6 +122,7 @@ class Settings:
     def from_env(cls) -> "Settings":
         return cls(
             model=os.getenv("GROQ_MODEL", cls.model),
+            fast_model=os.getenv("GROQ_FAST_MODEL", cls.fast_model).strip(),
             temperature=float(os.getenv("GROQ_TEMPERATURE", "0.7")),
             max_tokens=int(os.getenv("GROQ_MAX_TOKENS", "2500")),
             reasoning_effort=os.getenv("GROQ_REASONING_EFFORT", "").strip().lower(),
@@ -318,6 +328,8 @@ class WorkflowState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
     guard_blocked: NotRequired[bool]
     memory_events: NotRequired[list[dict[str, Any]]]
+    research_plan: NotRequired[dict[str, Any]]
+    research_notes: NotRequired[Annotated[list[dict[str, Any]], merge_notes]]
 
 
 BLOCKED_PLACEHOLDER = "[Message withheld by guardrails]"
@@ -325,7 +337,8 @@ BLOCKED_PLACEHOLDER = "[Message withheld by guardrails]"
 
 def build_graph(model: Any, *, checkpointer: Any = None, store: Optional[BaseStore] = None,
                 rails: Optional[Guardrails] = None, rag_store: Optional[RagStore] = None,
-                settings: Settings = SETTINGS, memory_extractor: Optional[MemoryExtractor] = None) -> Any:
+                settings: Settings = SETTINGS, memory_extractor: Optional[MemoryExtractor] = None,
+                fast_model: Any = None, research_settings: Optional[ResearchSettings] = None) -> Any:
     """Compile the chat graph around any chat model that supports ``bind_tools``.
 
     With ``memory_extractor`` (auto memory), facts are learned in a branch that runs
@@ -335,16 +348,30 @@ def build_graph(model: Any, *, checkpointer: Any = None, store: Optional[BaseSto
     rails = rails or guard()
     auto_memory = memory_extractor is not None
     documents = rag_store or rag
+    research = research_settings or ResearchSettings.from_env()
+    models = {"smart": model, "fast": fast_model or model}
     bound_models: dict[tuple[str, ...], Any] = {}
     bound_lock = threading.Lock()
 
-    def bound_model(names: list[str]) -> Any:
+    def with_backup(primary: Any, backup: Any, tier: str) -> Any:
+        """fast -> smart on any failure (e.g. tool_use_failed); smart -> fast on rate limits."""
+        if fast_model is None:
+            return primary
+        return ModelWithBackup(primary, backup, _RATE_LIMIT_ERRORS if tier == "smart" else (Exception,))
+
+    def bound_model(names: list[str], tier: str = "smart") -> Any:
         """Model bound to just these tools (cached: routing reuses a few combinations)."""
-        key = tuple(names)
+        key = (tier, *names)
         with bound_lock:
             if key not in bound_models:
-                bound_models[key] = model.bind_tools([TOOLS_BY_NAME[name] for name in names])
+                tools = [TOOLS_BY_NAME[name] for name in names]
+                other = "fast" if tier == "smart" else "smart"
+                bound_models[key] = with_backup(models[tier].bind_tools(tools), models[other].bind_tools(tools), tier)
             return bound_models[key]
+
+    def raw_model(tier: str) -> Any:
+        other = "fast" if tier == "smart" else "smart"
+        return with_backup(models[tier], models[other], tier)
 
     def tools_for_turn(messages: list[BaseMessage], *, has_document: bool, memory_on: bool) -> list[str]:
         humans = [_text(m) for m in messages if isinstance(m, HumanMessage)][-2:]
@@ -395,9 +422,14 @@ def build_graph(model: Any, *, checkpointer: Any = None, store: Optional[BaseSto
             logger.warning("document_lookup_failed error_type=%s", type(error).__name__)
             document = None
         system = SystemMessage(content=build_system_prompt(document, tool_budget_reached=budget_reached))
-        active = model if budget_reached else bound_model(
-            tools_for_turn(messages, has_document=bool(document), memory_on=memory_on))
+        last_human = next((_text(m) for m in reversed(messages) if isinstance(m, HumanMessage)), "")
+        tier = "smart" if fast_model is None else choose_tier(
+            last_human, has_document=bool(document), mode=str(settings_cfg.get("model_mode") or "auto"))
+        active = raw_model(tier) if budget_reached else bound_model(
+            tools_for_turn(messages, has_document=bool(document), memory_on=memory_on), tier)
         response = active.invoke([system, *context])
+        if isinstance(response, AIMessage):
+            response.response_metadata = {**(response.response_metadata or {}), "model_tier": tier}
         if budget_reached and isinstance(response, AIMessage) and response.tool_calls:
             # Hard stop for tool loops even if the model ignores the budget note.
             response = AIMessage(content=_text(response) or "I couldn't finish this with the available tools. "
@@ -419,9 +451,38 @@ def build_graph(model: Any, *, checkpointer: Any = None, store: Optional[BaseSto
     def route_after_input(state: WorkflowState, config: RunnableConfig) -> Any:
         if state.get("guard_blocked"):
             return END
-        if auto_memory and config.get("configurable", {}).get("memory_enabled") is True:
-            return ["chat_node", "memory_writer"]
-        return "chat_node"
+        configurable = config.get("configurable", {})
+        first = "research_planner" if configurable.get("research_mode") is True else "chat_node"
+        if auto_memory and configurable.get("memory_enabled") is True:
+            return [first, "memory_writer"]
+        return first
+
+    def _request(state: WorkflowState) -> str:
+        return next((_text(m) for m in reversed(state["messages"]) if isinstance(m, HumanMessage)), "")
+
+    def research_planner(state: WorkflowState) -> dict:
+        plan = make_plan(models["smart"], _request(state), research)
+        logger.info("research_plan questions=%d", len(plan["questions"]))
+        return {"research_plan": plan, "research_notes": None}
+
+    def fan_out_research(state: WorkflowState) -> list[Send]:
+        return [Send("researcher", {"index": i, "question": q["question"], "query": q["query"]})
+                for i, q in enumerate(state["research_plan"]["questions"])]
+
+    def researcher(payload: dict) -> dict:
+        note = research_question(raw_model("fast"), payload["question"], payload["query"], payload["index"], research)
+        return {"research_notes": [note]}
+
+    def research_writer(state: WorkflowState) -> dict:
+        plan = state.get("research_plan") or {"title": "", "questions": []}
+        try:
+            report, sources = write_report(raw_model("smart"), _request(state), plan, state.get("research_notes") or [])
+        except Exception as error:  # noqa: BLE001
+            logger.warning("research_write_failed error_type=%s", type(error).__name__)
+            if isinstance(error, _RATE_LIMIT_ERRORS):
+                raise
+            report, sources = "The research report could not be written. Please try again.", []
+        return {"messages": [as_report_message(report, sources, plan)]}
 
     def route_after_chat(state: WorkflowState) -> str:
         last = state["messages"][-1]
@@ -498,13 +559,46 @@ def build_graph(model: Any, *, checkpointer: Any = None, store: Optional[BaseSto
     builder.add_node("tools", ToolNode([*TOOLS, save_memory], handle_tool_errors=True, wrap_tool_call=_wrap_tool_call))
     builder.add_node("output_guard", output_guard)
     builder.add_node("memory_writer", memory_writer)
+    builder.add_node("research_planner", research_planner)
+    builder.add_node("researcher", researcher)
+    builder.add_node("research_writer", research_writer)
     builder.add_edge(START, "input_guard")
-    builder.add_conditional_edges("input_guard", route_after_input, ["chat_node", "memory_writer", END])
+    builder.add_conditional_edges("input_guard", route_after_input,
+                                  ["chat_node", "research_planner", "memory_writer", END])
+    builder.add_conditional_edges("research_planner", fan_out_research, ["researcher"])
+    builder.add_edge("researcher", "research_writer")
+    builder.add_edge("research_writer", "output_guard")
     builder.add_edge("memory_writer", END)
     builder.add_conditional_edges("chat_node", route_after_chat, ["tool_gate", "output_guard"])
     builder.add_edge("tools", "chat_node")
     builder.add_edge("output_guard", END)
     return builder.compile(checkpointer=checkpointer, store=store)
+
+
+try:
+    from groq import RateLimitError as _GroqRateLimit
+
+    _RATE_LIMIT_ERRORS: tuple[type[BaseException], ...] = (_GroqRateLimit,)
+except ImportError:  # pragma: no cover
+    _RATE_LIMIT_ERRORS = (RuntimeError,)
+
+
+class ModelWithBackup:
+    """Try ``primary``; on ``errors`` call ``backup`` with the same input.
+
+    Used instead of ``Runnable.with_fallbacks``, which breaks LangSmith run tracking inside
+    LangGraph ("No indexed run ID"). Callbacks and tracing flow through the graph's context.
+    """
+
+    def __init__(self, primary: Any, backup: Any, errors: tuple[type[BaseException], ...]) -> None:
+        self.primary, self.backup, self.errors = primary, backup, errors
+
+    def invoke(self, messages: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return self.primary.invoke(messages, *args, **kwargs)
+        except self.errors as error:
+            logger.warning("model_fallback error_type=%s", type(error).__name__)
+            return self.backup.invoke(messages, *args, **kwargs)
 
 
 def _approved_ids(decision: Any, pending: list[dict]) -> set[str]:
@@ -565,14 +659,14 @@ def create_checkpointer() -> tuple[Any, Any]:
     return SqliteSaver(conn=connection), connection
 
 
-def create_model(settings: Settings = SETTINGS) -> Any:
+def create_model(settings: Settings = SETTINGS, model_name: Optional[str] = None, max_retries: int = 2) -> Any:
     from langchain_groq import ChatGroq
 
     if not os.getenv("GROQ_API_KEY"):
         raise RuntimeError("GROQ_API_KEY is not configured.")
     kwargs: dict[str, Any] = {
-        "model": settings.model, "temperature": settings.temperature,
-        "max_tokens": settings.max_tokens, "timeout": 60, "max_retries": 2,
+        "model": model_name or settings.model, "temperature": settings.temperature,
+        "max_tokens": settings.max_tokens, "timeout": 60, "max_retries": max_retries,
     }
     if settings.reasoning_effort in {"low", "medium", "high"}:
         kwargs["reasoning_effort"] = settings.reasoning_effort
@@ -589,10 +683,12 @@ def _ensure_runtime() -> dict[str, Any]:
             checkpointer, connection = create_checkpointer()
             store = create_memory_store()
             model = create_model()
+            # No retries on the fast model: on a rate limit it hands over to the smart model at once.
+            fast = create_model(model_name=SETTINGS.fast_model, max_retries=0) if SETTINGS.fast_model and SETTINGS.fast_model != SETTINGS.model else None
             _runtime.update(
                 checkpointer=checkpointer, conn=connection, memory_store=store,
                 chatbot=build_graph(model, checkpointer=checkpointer, store=store,
-                                    memory_extractor=MemoryExtractor.from_env()),
+                                    memory_extractor=MemoryExtractor.from_env(), fast_model=fast),
             )
         return _runtime
 

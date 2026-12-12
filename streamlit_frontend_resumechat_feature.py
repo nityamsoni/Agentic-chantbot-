@@ -246,8 +246,11 @@ TOOL_LABELS = {
     "calculator": "Calculating", "get_stock_price": "Fetching market data", "currency_convert": "Converting currency",
     "get_weather": "Checking weather", "wikipedia_lookup": "Looking up Wikipedia", "datetime_tool": "Checking the clock",
     "manage_notes": "Notes", "rag_tool": "Searching your PDF", "save_memory": "Saving to memory",
+    "research": "Researching",
 }
+RESEARCH_PER_10_MIN = int(os.getenv("RESEARCH_PER_10_MIN", "3"))
 TOOL_ICONS = {
+    "research": "🔬",
     "web_search": "🔎", "news_search": "📰", "fetch_url": "🌐", "calculator": "🧮", "get_stock_price": "📈",
     "currency_convert": "💱", "get_weather": "🌤️", "wikipedia_lookup": "📚", "datetime_tool": "🕒",
     "manage_notes": "📝", "rag_tool": "📄", "save_memory": "🧠",
@@ -508,6 +511,8 @@ def build_config(thread_id: str) -> dict[str, Any]:
             "thread_id": thread_id, "thread_owner_id": str(user["id"]),
             "user_id": user.get("memory_user_id"),
             "memory_enabled": st.session_state.get("memory_enabled", False) is True,
+            "model_mode": str(st.session_state.get("model_mode") or "Auto").lower(),
+            "research_mode": st.session_state.get("research_mode") is True,
         },
         "metadata": {"thread_id": thread_id}, "run_name": "chat_turn",
     }
@@ -580,10 +585,28 @@ def format_messages(messages: list[BaseMessage]) -> list[dict[str, Any]]:
                 charts.append(chart)
         elif isinstance(message, AIMessage):
             steps.extend(tool_step(call) for call in message.tool_calls)
+            research = (message.response_metadata or {}).get("research")
+            if isinstance(research, dict):
+                steps = [{"id": f"r{i}", "name": "research", "detail": q, "status": "done"}
+                         for i, q in enumerate(research.get("questions") or [])]
             if message.content:
                 formatted.append({"role": "assistant", "content": message.content, "sources": list(sources),
-                                  "steps": list(steps), "charts": list(charts)})
+                                  "steps": list(steps), "charts": list(charts),
+                                  "model": model_label(message), "research": bool(research)})
     return formatted
+
+
+def model_label(message: AIMessage) -> str:
+    meta = message.response_metadata or {}
+    if meta.get("research"):
+        return "🔬 Deep research"
+    name = str(meta.get("model_name") or "").split("/")[-1]
+    tier = meta.get("model_tier")
+    if not tier and not name:
+        return ""
+    if not tier:
+        tier = "fast" if "20b" in name else "smart"
+    return f"{'⚡ Fast' if tier == 'fast' else '🧠 Smart'}" + (f" · {name}" if name else "")
 
 
 def pending_approval(thread_id: str) -> dict[str, Any] | None:
@@ -664,7 +687,9 @@ def render_sidebar(user: dict[str, Any]) -> None:
             reset_chat(user["id"])
             st.rerun()
         with st.expander("Settings"):
-            st.text_input("Model", "openai/gpt-oss-120b", disabled=True)
+            st.segmented_control("Model", ["Auto", "Fast", "Smart"], default="Auto", key="model_mode",
+                                 help="Auto sends simple messages to gpt-oss-20b (fast) and reasoning, writing, "
+                                      "code and document work to gpt-oss-120b (smart).")
             st.number_input("Temperature", value=0.7, disabled=True)
             st.number_input("Retrieved chunks", value=4, disabled=True)
             st.toggle("Timing details", key="show_timings")
@@ -786,7 +811,7 @@ class PdfRejected(Exception):
 
 GUARD_NODES = {"input_guard", "output_guard"}
 # Nodes whose internal model tokens must never be shown as answer text.
-SILENT_NODES = GUARD_NODES | {"memory_writer"}
+SILENT_NODES = GUARD_NODES | {"memory_writer", "research_planner", "researcher"}
 
 
 def memory_notice_from_events(events: list[Any]) -> str:
@@ -820,6 +845,8 @@ def stream_answer(user_input: str, thread_id: str, *, resume: bool = False, comm
     steps: list[dict[str, Any]] = []
     charts: list[dict[str, Any]] = []
     approval: dict[str, Any] = {}
+    model_info = {"label": ""}
+    writing = {"started": False}
     first_token: float | None = None
     answer_parts: list[str] = []
     memory_saved = False
@@ -864,6 +891,27 @@ def stream_answer(user_input: str, thread_id: str, *, resume: bool = False, comm
                             if isinstance(message, AIMessage):
                                 guard.update(replaced=message.content)
                         continue
+                    if node == "research_planner":
+                        plan = update.get("research_plan") or {}
+                        steps[:] = [{"id": f"r{i}", "name": "research", "detail": q.get("question", ""), "status": "running"}
+                                    for i, q in enumerate(plan.get("questions") or [])]
+                        status.update(label=f"Researching {len(steps)} questions in parallel...", expanded=True)
+                        render_steps(steps_box, steps)
+                        continue
+                    if node == "researcher":
+                        for note in update.get("research_notes") or []:
+                            for step in steps:
+                                if step["id"] == f"r{note.get('index')}":
+                                    step["status"] = "done"
+                                    step["detail"] = f"{note.get('question', '')} · {len(note.get('sources') or [])} sources"
+                        render_steps(steps_box, steps)
+                        continue
+                    if node == "research_writer":
+                        for message in update.get("messages", []):
+                            if isinstance(message, AIMessage):
+                                guard.update(replaced=message.content)  # adds the deterministic sources list
+                                model_info["label"] = model_label(message)
+                        continue
                     if node == "memory_writer":
                         events = update.get("memory_events") or []
                         notice = memory_notice_from_events(events)
@@ -874,6 +922,8 @@ def stream_answer(user_input: str, thread_id: str, *, resume: bool = False, comm
                             memory_saved = True  # refresh sidebar topics
                         continue
                     for message in update.get("messages", []):
+                        if node == "chat_node" and isinstance(message, AIMessage) and not message.tool_calls:
+                            model_info["label"] = model_label(message)
                         if isinstance(message, AIMessage) and message.tool_calls:
                             steps.extend(tool_step(call) for call in message.tool_calls)
                             labels = sorted({TOOL_LABELS.get(c["name"], c["name"]) for c in message.tool_calls})
@@ -910,6 +960,9 @@ def stream_answer(user_input: str, thread_id: str, *, resume: bool = False, comm
                 node = metadata.get("langgraph_node") if isinstance(metadata, dict) else None
                 if node in SILENT_NODES:
                     continue
+                if node == "research_writer" and not writing["started"]:
+                    writing["started"] = True
+                    status.update(label="Writing the report...", expanded=False)
                 if isinstance(message, AIMessage) and isinstance(message.content, str) and message.content:
                     if first_token is None:
                         first_token = perf_counter() - started
@@ -929,7 +982,10 @@ def stream_answer(user_input: str, thread_id: str, *, resume: bool = False, comm
         elif approval:
             status.update(label="Waiting for your approval", state="complete", expanded=False)
         elif answer_parts:
-            done = f"Done · {len(steps)} tool call{'s' if len(steps) != 1 else ''}" if steps else "Complete"
+            if any(step["name"] == "research" for step in steps):
+                done = f"Research complete · {len(steps)} questions"
+            else:
+                done = f"Done · {len(steps)} tool call{'s' if len(steps) != 1 else ''}" if steps else "Complete"
             status.update(label=done, state="complete", expanded=False)
         else:
             error = True
@@ -952,7 +1008,8 @@ def stream_answer(user_input: str, thread_id: str, *, resume: bool = False, comm
         status.update(label="Response interrupted", state="error")
     total = perf_counter() - started
     logger.info("total_response_seconds=%.3f success=%s", total, not error)
-    result_extra: dict[str, Any] = {"steps": steps, "charts": charts}
+    result_extra: dict[str, Any] = {"steps": steps, "charts": charts, "model": model_info["label"],
+                                    "research": any(step["name"] == "research" for step in steps)}
     if approval:
         result_extra["approval"] = approval
     return {**result_extra, "role": "assistant", "content": "".join(answer_parts), "sources": sources,
@@ -1020,6 +1077,8 @@ def render_answer_details(message: dict[str, Any], *, allow_retry: bool = False)
     if message.get("content") and not message.get("approval"):
         with st.expander("Copy answer"):
             st.code(message["content"], language=None, wrap_lines=True)
+    if message.get("model"):
+        st.caption(message["model"])
     if st.session_state.get("show_timings") and message.get("timing"):
         timing = message["timing"]
         first = timing["first_token"]
@@ -1059,6 +1118,9 @@ def render_chat() -> None:
             doc = document_info(thread_id)
             doc_status = st.empty()
             doc_status.html(doc_chip_html(doc))
+            st.toggle("🔬 Deep research", key="research_mode",
+                      help="Plans sub-questions, researches them in parallel on the web, reads the top pages "
+                           "and writes a cited report. Slower and uses more quota.")
             welcome = st.empty()
             if not had_history:
                 first_name = _esc((st.session_state.auth_user.get("name") or "there").split()[0])
@@ -1135,6 +1197,12 @@ def render_chat() -> None:
     if wait > 0:
         turn.warning(f"You're sending messages too quickly. Wait {int(wait) + 1} seconds and try again.")
         return
+    if st.session_state.get("research_mode") is True:
+        wait = get_limiter().hit(f"research:{user['id']}", RESEARCH_PER_10_MIN, 600)
+        if wait > 0:
+            turn.warning(f"Deep research is limited to {RESEARCH_PER_10_MIN} reports per 10 minutes. "
+                         f"Try again in {int(wait) + 1} seconds or turn it off for a normal answer.")
+            return
     welcome.empty()
     history.append({"role": "user", "content": text})
     with turn:

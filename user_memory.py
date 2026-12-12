@@ -262,7 +262,7 @@ def saves_in_current_turn(messages: list[BaseMessage]) -> int:
 
 # --------------------------------------------------------------------------
 # CRUD
-# --------------------------------------------------------------------------
+# -------------------------------------------------- ------------------------
 
 def _key_for(category: str, fact: str) -> str:
     if category in SINGLE_VALUE:
@@ -270,7 +270,8 @@ def _key_for(category: str, fact: str) -> str:
     return f"{category}:{hashlib.sha256(fact.casefold().encode()).hexdigest()[:12]}"
 
 
-def _category_of(key: str) -> str:
+def _category_of(key : str) -> str:
+    
     return key.split(":", 1)[0]
 
 
