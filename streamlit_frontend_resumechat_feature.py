@@ -17,6 +17,7 @@ import streamlit as st
 from groq import RateLimitError
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langgraph.store.memory import InMemoryStore
+from langgraph.types import Command
 
 
 def _refresh_stale_modules() -> None:
@@ -40,7 +41,7 @@ from user_memory import list_memories, list_episodes, edit_memory, delete_memory
 
 APP_TITLE = "Agentic RAG Chatbot"
 APP_SUBTITLE = "Long-Term Memory"
-BRAND = "Resume Copilot"
+BRAND = "Copilot"
 AVATARS = {"assistant": ":material/auto_awesome:", "user": ":material/person:"}
 
 APP_CSS = """
@@ -53,6 +54,14 @@ APP_CSS = """
   --shadow-md: 0 1px 2px rgba(20, 32, 31, .04), 0 8px 24px -8px rgba(20, 32, 31, .12);
   --shadow-lg: 0 2px 4px rgba(20, 32, 31, .04), 0 24px 48px -16px rgba(11, 79, 74, .22);
 }
+
+/* Agent: chart header + steps */
+.rc-chart-head { display:flex; gap:.75rem; align-items:baseline; margin:.6rem 0 -.2rem; font-size:.92rem; }
+.rc-chart-head b { font-family: "Fraunces", serif; font-size:1.05rem; color: var(--ink); }
+.rc-chart-head span { color: var(--muted); }
+.rc-chart-head .up { color: var(--accent); font-weight:600; }
+.rc-chart-head .down { color: #B42318; font-weight:600; }
+[data-testid="stExpander"] code { font-size:.8rem; }
 
 /* Chrome */
 header[data-testid="stHeader"] { background: transparent; }
@@ -225,11 +234,24 @@ LOGIN_LOCK_SECONDS = 300
 USER_MESSAGES_PER_MINUTE = int(os.getenv("USER_MESSAGES_PER_MINUTE", "8"))
 MEMORY_DEFAULT_ENABLED = os.getenv("MEMORY_DEFAULT_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
 SUGGESTED_PROMPTS = [
+    "Compare NVDA and AMD over the last 3 months",
+    "What's the weather in Ahmedabad this week?",
+    "Latest AI news, with sources",
     "Review my resume for a GenAI Engineer role",
-    "Summarize the skills section",
-    "What's missing from this resume?",
-    "Rewrite my project bullets to be more impactful",
+    "Convert 2,500 USD to INR",
+    "Add 'renew passport' to my notes",
 ]
+TOOL_LABELS = {
+    "web_search": "Searching the web", "news_search": "Checking the news", "fetch_url": "Reading page",
+    "calculator": "Calculating", "get_stock_price": "Fetching market data", "currency_convert": "Converting currency",
+    "get_weather": "Checking weather", "wikipedia_lookup": "Looking up Wikipedia", "datetime_tool": "Checking the clock",
+    "manage_notes": "Notes", "rag_tool": "Searching your PDF", "save_memory": "Saving to memory",
+}
+TOOL_ICONS = {
+    "web_search": "🔎", "news_search": "📰", "fetch_url": "🌐", "calculator": "🧮", "get_stock_price": "📈",
+    "currency_convert": "💱", "get_weather": "🌤️", "wikipedia_lookup": "📚", "datetime_tool": "🕒",
+    "manage_notes": "📝", "rag_tool": "📄", "save_memory": "🧠",
+}
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
@@ -413,15 +435,15 @@ def render_auth() -> None:
                 <div class="rc-auth-panel">
                   <div>
                     <div class="rc-brand"><div class="rc-mark">✦</div><div>{BRAND}<small>{APP_TITLE}</small></div></div>
-                    <h2>Your career,<br><em>sharply</em> told.</h2>
-                    <p class="lead">An AI copilot that reads your resume, remembers your goals,
-                      and helps you land the next role.</p>
-                    <div class="rc-feature"><i>◎</i><div><b>Grounded resume review</b>
-                      <span>Answers cite the pages of the PDF you attach.</span></div></div>
+                    <h2>Ask anything.<br>It <em>gets it done</em>.</h2>
+                    <p class="lead">An agentic copilot that searches, reads, calculates, tracks markets
+                      and weather, reads your PDFs and remembers what matters to you.</p>
+                    <div class="rc-feature"><i>⚡</i><div><b>10+ live tools, in parallel</b>
+                      <span>Web, news, stocks, FX, weather, Wikipedia, maths, notes, your PDFs.</span></div></div>
                     <div class="rc-feature"><i>∞</i><div><b>Memory across chats</b>
                       <span>Learns your role, skills and goals. Edit or erase any time.</span></div></div>
-                    <div class="rc-feature"><i>⛨</i><div><b>Guarded by design</b>
-                      <span>Injection checks, secret redaction and safety screening.</span></div></div>
+                    <div class="rc-feature"><i>⛨</i><div><b>You stay in control</b>
+                      <span>Actions wait for your approval. Guardrails screen every step.</span></div></div>
                   </div>
                   <div class="rc-auth-foot">Groq · LangGraph · FAISS · LangSmith</div>
                 </div>""")
@@ -430,7 +452,7 @@ def render_auth() -> None:
                                             label_visibility="collapsed")
                 registering = mode == "Register"
                 st.html(f"""<div class="rc-auth-head"><h3>{'Create your account' if registering else 'Welcome back'}</h3>
-                    <p>{'Start a smarter job search in under a minute.' if registering
+                    <p>{'Your own AI agent, ready in under a minute.' if registering
                         else 'Sign in to pick up where you left off.'}</p></div>""")
                 if registering:
                     render_register_form()
@@ -517,20 +539,64 @@ def extract_sources(message: ToolMessage) -> list[dict[str, Any]]:
     return sources
 
 
+def tool_step(call: dict[str, Any]) -> dict[str, Any]:
+    args = call.get("args") or {}
+    detail = ", ".join(str(v)[:50] for v in args.values() if v not in ("", None, 0))[:90]
+    return {"id": call.get("id"), "name": call.get("name", ""), "detail": detail, "status": "running"}
+
+
+def finish_step(steps: list[dict[str, Any]], message: ToolMessage) -> None:
+    content = message.content if isinstance(message.content, str) else ""
+    failed = message.status == "error" or '"error"' in content[:200]
+    for step in steps:
+        if step.get("id") == message.tool_call_id:
+            step["status"] = "declined" if "declined" in content[:200] else ("error" if failed else "done")
+            step["cached"] = '"cached": true' in content
+            return
+
+
+def extract_chart(message: ToolMessage) -> dict[str, Any] | None:
+    artifact = getattr(message, "artifact", None)
+    if message.name == "get_stock_price" and isinstance(artifact, dict) and len(artifact.get("history") or []) > 1:
+        return artifact
+    return None
+
+
 def format_messages(messages: list[BaseMessage]) -> list[dict[str, Any]]:
-    """Restore visible answers and their retrieved source previews."""
+    """Restore visible answers with their sources, agent steps and charts."""
     formatted = []
     sources: list[dict[str, Any]] = []
+    steps: list[dict[str, Any]] = []
+    charts: list[dict[str, Any]] = []
     for message in messages:
         if isinstance(message, HumanMessage):
-            sources = []
+            sources, steps, charts = [], [], []
             formatted.append({"role": "user", "content": message.content})
         elif isinstance(message, ToolMessage):
             sources.extend(extract_sources(message))
-        elif isinstance(message, AIMessage) and message.content:
-            formatted.append({"role": "assistant", "content": message.content,
-                              "sources": list(sources)})
+            finish_step(steps, message)
+            chart = extract_chart(message)
+            if chart:
+                charts.append(chart)
+        elif isinstance(message, AIMessage):
+            steps.extend(tool_step(call) for call in message.tool_calls)
+            if message.content:
+                formatted.append({"role": "assistant", "content": message.content, "sources": list(sources),
+                                  "steps": list(steps), "charts": list(charts)})
     return formatted
+
+
+def pending_approval(thread_id: str) -> dict[str, Any] | None:
+    """The approval request a paused run is waiting on, if any."""
+    try:
+        snapshot = backend.chatbot.get_state(build_config(thread_id))
+    except Exception:  # noqa: BLE001
+        return None
+    for item in getattr(snapshot, "interrupts", ()) or ():
+        value = getattr(item, "value", None)
+        if isinstance(value, dict) and value.get("type") == "tool_approval":
+            return value
+    return None
 
 
 def get_thread_title(thread_id: str) -> str:
@@ -557,6 +623,9 @@ def reset_chat(user_id: int) -> None:
 def select_thread(thread_id: str) -> None:
     st.session_state.thread_id = thread_id
     st.session_state.message_history = format_messages(load_converstaion(thread_id))
+    approval = pending_approval(thread_id)
+    if approval:
+        st.session_state.message_history.append({"role": "assistant", "content": "", "approval": approval})
 
 
 def sync_threads(user_id: int, force: bool = False) -> None:
@@ -733,27 +802,51 @@ def memory_notice_from_events(events: list[Any]) -> str:
     return " · ".join(parts)
 
 
-def stream_answer(user_input: str, thread_id: str, *, resume: bool = False) -> dict[str, Any]:
-    """Stream the unchanged graph and record client-observed latency."""
+def render_steps(container: Any, steps: list[dict[str, Any]]) -> None:
+    marks = {"running": "⏳", "done": "✓", "error": "⚠", "declined": "✕"}
+    lines = []
+    for step in steps:
+        label = f"{TOOL_ICONS.get(step['name'], '🔧')} **{TOOL_LABELS.get(step['name'], step['name'])}**"
+        detail = f" · `{step['detail']}`" if step.get("detail") else ""
+        cached = " · _cached_" if step.get("cached") else ""
+        lines.append(f"{marks.get(step.get('status'), '•')} {label}{detail}{cached}")
+    container.markdown("  \n".join(lines) if lines else "")
+
+
+def stream_answer(user_input: str, thread_id: str, *, resume: bool = False, command: Any = None) -> dict[str, Any]:
+    """Stream the graph, showing live agent steps, and record client-observed latency."""
     started = perf_counter()
     sources: list[dict[str, Any]] = []
+    steps: list[dict[str, Any]] = []
+    charts: list[dict[str, Any]] = []
+    approval: dict[str, Any] = {}
     first_token: float | None = None
     answer_parts: list[str] = []
     memory_saved = False
     memory_problem = ""
     failure: dict[str, Any] = {}
     guard: dict[str, Any] = {}
-    status = st.status("Checking message..." if not resume else "Thinking...", expanded=False)
+    status = st.status("Thinking..." if resume or command is not None else "Checking message...", expanded=False)
+    with status:
+        steps_box = st.empty()
     answer_box = st.empty()
 
     def tokens() -> Iterator[str]:
         nonlocal first_token, memory_saved, memory_problem
+        graph_input = command if command is not None else (
+            None if resume else {"messages": [HumanMessage(content=user_input)]})
         for mode, event in backend.chatbot.stream(
-            None if resume else {"messages": [HumanMessage(content=user_input)]},
-            config=build_config(thread_id), stream_mode=["messages", "updates"],
+            graph_input, config=build_config(thread_id), stream_mode=["messages", "updates"],
         ):
             if mode == "updates":
                 for node, update in event.items():
+                    if node == "__interrupt__":
+                        for item in update or ():
+                            value = getattr(item, "value", None)
+                            if isinstance(value, dict) and value.get("type") == "tool_approval":
+                                approval.update(value)
+                                status.update(label="Waiting for your approval", state="running")
+                        continue
                     if not isinstance(update, dict):
                         continue
                     if node == "input_guard":
@@ -782,9 +875,16 @@ def stream_answer(user_input: str, thread_id: str, *, resume: bool = False) -> d
                         continue
                     for message in update.get("messages", []):
                         if isinstance(message, AIMessage) and message.tool_calls:
-                            names = ", ".join(call["name"] for call in message.tool_calls)
-                            status.update(label=f"Using {names}...")
+                            steps.extend(tool_step(call) for call in message.tool_calls)
+                            labels = sorted({TOOL_LABELS.get(c["name"], c["name"]) for c in message.tool_calls})
+                            status.update(label=" · ".join(labels) + "...", expanded=True)
+                            render_steps(steps_box, steps)
                         elif isinstance(message, ToolMessage):
+                            finish_step(steps, message)
+                            render_steps(steps_box, steps)
+                            chart = extract_chart(message)
+                            if chart:
+                                charts.append(chart)
                             if message.name == "save_memory" and isinstance(message.content, str):
                                 try:
                                     result = json.loads(message.content)
@@ -826,8 +926,11 @@ def stream_answer(user_input: str, thread_id: str, *, resume: bool = False) -> d
             answer_box.markdown(guard["replaced"])
         if guard.get("blocked"):
             status.update(label="Blocked by guardrails", state="error")
+        elif approval:
+            status.update(label="Waiting for your approval", state="complete", expanded=False)
         elif answer_parts:
-            status.update(label="Complete", state="complete")
+            done = f"Done · {len(steps)} tool call{'s' if len(steps) != 1 else ''}" if steps else "Complete"
+            status.update(label=done, state="complete", expanded=False)
         else:
             error = True
             status.update(label="No answer received", state="error")
@@ -849,13 +952,58 @@ def stream_answer(user_input: str, thread_id: str, *, resume: bool = False) -> d
         status.update(label="Response interrupted", state="error")
     total = perf_counter() - started
     logger.info("total_response_seconds=%.3f success=%s", total, not error)
-    return {"role": "assistant", "content": "".join(answer_parts), "sources": sources,
+    result_extra: dict[str, Any] = {"steps": steps, "charts": charts}
+    if approval:
+        result_extra["approval"] = approval
+    return {**result_extra, "role": "assistant", "content": "".join(answer_parts), "sources": sources,
             "timing": {"first_token": first_token, "total": total}, "error": error,
             "memory_saved": memory_saved, "memory_problem": memory_problem,
             "guard_blocked": bool(guard.get("blocked")), "redacted_input": guard.get("redacted"), **failure}
 
 
+def render_charts(charts: list[dict[str, Any]]) -> None:
+    import pandas as pd
+
+    for chart in charts[:4]:
+        history = chart.get("history") or []
+        frame = pd.DataFrame(history).set_index("date")
+        first, last = history[0]["close"], history[-1]["close"]
+        change = (last - first) / first * 100 if first else 0
+        st.html(f'<div class="rc-chart-head"><b>{_esc(chart.get("symbol", ""))}</b>'
+                f'<span>{last:,.2f} {_esc(chart.get("currency") or "")}</span>'
+                f'<span class="{"up" if change >= 0 else "down"}">{change:+.2f}%</span></div>')
+        st.line_chart(frame, y="close", height=200, color="#0F766E" if change >= 0 else "#B42318",
+                      x_label="", y_label="")
+
+
+def render_approval(message: dict[str, Any], *, active: bool) -> None:
+    approval = message.get("approval") or {}
+    calls = approval.get("calls") or []
+    with st.container(border=True, key=f"approval_{len(calls)}_{calls[0]['id'] if calls else 'x'}"):
+        st.markdown("**:material/verified_user: Approval needed**")
+        for call in calls:
+            st.markdown(f"{TOOL_ICONS.get(call.get('name'), '🔧')} {call.get('description') or call.get('name')}")
+        if not active:
+            st.caption("This request is no longer pending.")
+            return
+        approve, decline, _ = st.columns([1, 1, 3])
+        if approve.button("Approve", type="primary", icon=":material/check:", key="approve_action"):
+            st.session_state.approval_decision = (st.session_state.thread_id, True)
+            st.rerun()
+        if decline.button("Decline", icon=":material/close:", key="decline_action"):
+            st.session_state.approval_decision = (st.session_state.thread_id, False)
+            st.rerun()
+
+
 def render_answer_details(message: dict[str, Any], *, allow_retry: bool = False) -> None:
+    if message.get("charts"):
+        render_charts(message["charts"])
+    if message.get("approval"):
+        render_approval(message, active=allow_retry)
+    steps = message.get("steps") or []
+    if steps and not message.get("approval"):
+        with st.expander(f"Agent steps · {len(steps)}", icon=":material/account_tree:"):
+            render_steps(st, steps)
     render_sources(message.get("sources", []))
     if message.get("error"):
         st.error(message.get("error_message", "The response could not finish. Check your connection and API configuration. Start a new conversation if this chat cannot continue."))
@@ -869,7 +1017,7 @@ def render_answer_details(message: dict[str, Any], *, allow_retry: bool = False)
                     st.warning(f"Wait another {int(remaining) + 1} seconds, then click Retry response. No request was sent.")
                 else:
                     st.session_state.retry_response = st.session_state.thread_id
-    if message.get("content"):
+    if message.get("content") and not message.get("approval"):
         with st.expander("Copy answer"):
             st.code(message["content"], language=None, wrap_lines=True)
     if st.session_state.get("show_timings") and message.get("timing"):
@@ -916,24 +1064,38 @@ def render_chat() -> None:
                 first_name = _esc((st.session_state.auth_user.get("name") or "there").split()[0])
                 with welcome.container():
                     with st.container(height=470, border=False, vertical_alignment="center"):
-                        st.html(f"""<div class="rc-hero"><h1>Hi {first_name}, let's make your
-                            resume <em>unmissable</em>.</h1>
-                            <p>Attach a PDF with the paperclip, or ask anything about your career.</p></div>""")
+                        st.html(f"""<div class="rc-hero"><h1>Hi {first_name}, what should we
+                            <em>get done</em>?</h1>
+                            <p>Live web, news, markets, weather and maths, plus your PDFs. Attach one with the paperclip.</p></div>""")
                         submission = render_composer(thread_id)
                         for index, column in enumerate(st.columns(2)):
                             with column:
-                                for prompt in SUGGESTED_PROMPTS[index::2]:
+                                for prompt in SUGGESTED_PROMPTS[index::2][:3]:
                                     if st.button(prompt, use_container_width=True):
                                         st.session_state.pending_prompt = prompt
             for index, message in enumerate(history):
                 with st.chat_message(message["role"], avatar=AVATARS.get(message["role"])):
-                    st.markdown(message["content"])
+                    if message["content"]:
+                        st.markdown(message["content"])
                     if message["role"] == "assistant":
                         render_answer_details(message, allow_retry=index == len(history) - 1)
             turn = st.container()
     if had_history:
-        waiting_retry = history[-1].get("error_kind") == "rate_limit"
-        submission = render_composer(thread_id, disabled=waiting_retry)
+        waiting = history[-1].get("error_kind") == "rate_limit" or bool(history[-1].get("approval"))
+        submission = render_composer(thread_id, disabled=waiting)
+    decision = st.session_state.pop("approval_decision", None)
+    if decision and decision[0] == thread_id and history and history[-1].get("approval"):
+        approved = decision[1]
+        if not pending_approval(thread_id):
+            history[-1] = {"role": "assistant", "content": "_This approval request expired. Ask again if needed._"}
+            st.rerun()
+        with turn:
+            with st.chat_message("assistant", avatar=AVATARS["assistant"]):
+                answer = stream_answer("", thread_id, command=Command(resume={"approved": approved}))
+                render_answer_details(answer, allow_retry=bool(answer.get("approval")))
+        history[-1] = answer
+        st.session_state.memory_notice = "Action approved" if approved else "Action declined"
+        st.rerun()
     if st.session_state.pop("retry_response", None) == thread_id:
         snapshot = backend.chatbot.get_state(build_config(thread_id))
         if "chat_node" not in snapshot.next:
@@ -980,14 +1142,14 @@ def render_chat() -> None:
             st.markdown(text)
         with st.chat_message("assistant", avatar=AVATARS["assistant"]):
             answer = stream_answer(text, thread_id)
-            render_answer_details(answer)
+            render_answer_details(answer, allow_retry=bool(answer.get("approval")))
     if answer.get("redacted_input"):
         history[-1]["content"] = answer["redacted_input"]
         st.session_state.memory_notice = "Sensitive values in your message were redacted"
     history.append(answer)
     st.session_state.thread_titles.setdefault(thread_id, text[:40])
     if (not had_history or answer.get("memory_saved") or answer.get("memory_problem")
-            or answer.get("redacted_input") or answer.get("error_kind") == "rate_limit"):
+            or answer.get("redacted_input") or answer.get("error_kind") == "rate_limit" or answer.get("approval")):
         st.rerun()
 
 

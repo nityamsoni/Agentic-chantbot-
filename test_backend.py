@@ -310,7 +310,7 @@ class GraphTests(unittest.TestCase):
 
     def test_tool_round_cap_forces_answer(self) -> None:
         loop = lambda messages: AIMessage(content="", tool_calls=[{
-            "name": "calculator", "args": {"first_num": 1, "second_num": 1, "operation": "add"},
+            "name": "calculator", "args": {"expression": f"{len(messages)}+1"},
             "id": f"c{len(messages)}"}])
         model = FakeModel([loop] * 10)
         result = self.graph(model).invoke({"messages": [HumanMessage(content="add forever")]}, cfg())
@@ -387,8 +387,8 @@ class GraphTests(unittest.TestCase):
 
     def test_tool_argument_validation(self) -> None:
         self.assertIn("error", backend.get_stock_price.invoke({"symbol": "DROP TABLE"}))
-        self.assertIn("error", backend.calculator.invoke({"first_num": 1, "second_num": 0, "operation": "div"}))
-        self.assertEqual(backend.calculator.invoke({"first_num": 2, "second_num": 3, "operation": "pow"})["result"], 8)
+        self.assertIn("error", backend.calculator.invoke({"expression": "1/0"}))
+        self.assertEqual(backend.calculator.invoke({"expression": "2**3"})["result"], 8)
 
 
 if __name__ == "__main__":

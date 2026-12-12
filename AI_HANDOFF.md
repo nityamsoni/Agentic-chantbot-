@@ -2,7 +2,23 @@
 
 Updated: 2026-12-12.
 
-## Latest Update: Automatic Cross-Thread Memory, Guardrail Test Script
+## Latest Update: Agentic Tools, Approval Interrupts, Routing, Caching (2026-12-13)
+
+- New `agent_tools.py`: web_search, news_search, fetch_url (SSRF-safe), safe AST calculator,
+  get_stock_price (Yahoo chart API + chart artifact, Alpha Vantage fallback), currency_convert,
+  get_weather, wikipedia_lookup, datetime_tool, manage_notes (store namespace ("notes", user_id)).
+- Graph: chat_node -> tool_gate -> tools. tool_gate enforces per-tool guardrails and calls
+  `interrupt()` for approval-required calls (TOOLS_REQUIRE_APPROVAL, default manage_notes add/delete),
+  then dispatches approved calls with `Send("tools", [calls])` (parallel). Rejected/declined calls
+  become error ToolMessages.
+- Tool routing per turn (`route_tools`), bound models cached per tool set.
+- Tool result cache (TTL + LRU, errors never cached). ToolNode `wrap_tool_call` logs timing and caps output.
+- Frontend: live agent steps in st.status, "Agent steps" expander, stock line charts from ToolMessage
+  artifacts, Approve/Decline card (composer disabled while pending; restored on thread reload).
+- Branding generalised to "Copilot" (general-purpose agent). LangSmith traces redact secrets.
+- Tests: 84 passing (new test_agent_tools.py). Live-checked: stocks, weather+time, notes approve/decline.
+
+## Earlier Update: Automatic Cross-Thread Memory, Guardrail Test Script
 
 - Memory is now automatic: graph forks after input_guard into chat_node and
   memory_writer (parallel, no added latency). memory_writer uses

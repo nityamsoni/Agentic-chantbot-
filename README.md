@@ -86,10 +86,10 @@ is retained, not replaced with a production identity provider.
 ## Test
 
 ```powershell
-.\myenv\Scripts\python.exe -m unittest test_frontend test_memory test_backend -v
+.\myenv\Scripts\python.exe -m unittest test_agent_tools test_frontend test_memory test_backend -v
 ```
 
-68 tests, no network calls, no model downloads. Tests always use temporary
+84 tests, no network calls, no model downloads. Tests always use temporary
 databases (`AUTH_DB_PATH`, temp dirs) and assert they never touch the real `auth.db`.
 
 - `test_backend.py`: guardrails (redaction, heuristics, classifier verdicts,
@@ -97,6 +97,10 @@ databases (`AUTH_DB_PATH`, temp dirs) and assert they never touch the real `auth
   persisted RAG (real FAISS + pypdf, fake embeddings), and the compiled graph
   (blocked input never reaches the model, RAG round trip, tool-round cap,
   output-guard rewrite in the checkpoint, cross-thread memory, tool validation).
+- `test_agent_tools.py`: safe calculator (code / huge-number rejection), SSRF
+  blocking, HTML extraction, argument validation, date maths, cache hits and
+  never-cached errors, tool routing, parallel calls, tool-gate rejections, and
+  `interrupt()` approval (approve runs the action, decline does not).
 - `test_memory.py`: natural "remember" requests, automatic extraction gate,
   cross-thread facts and topics, forget intent, grounding, sensitive-data
   rejection, single vs list categories, capacity, isolation, SQLite persistence.
@@ -110,8 +114,9 @@ databases (`AUTH_DB_PATH`, temp dirs) and assert they never touch the real `auth
 START -> input_guard --blocked--> END
               |
               v
-          chat_node <--> tools (rag_tool, web_search, calculator, get_stock_price, save_memory)
-              |
+          chat_node --tool calls--> tool_gate --approved--> tools (parallel) --> chat_node
+              |                       |
+              |                       +--rejected / declined--> chat_node
               v
          output_guard -> END
 ```
@@ -119,13 +124,52 @@ START -> input_guard --blocked--> END
 | File | Role |
 | --- | --- |
 | `streamlit_frontend_resumechat_feature.py` | UI, auth, rate limits, streaming, memory sidebar |
-| `langchain_backend.py` | prompt, tools, context trimming, graph, checkpointer |
+| `langchain_backend.py` | prompt, tool gate, routing per turn, context trimming, graph, checkpointer |
+| `agent_tools.py` | agent tools, result cache, SSRF-safe fetch, routing rules, approval policy |
 | `guardrails.py` | input / retrieval / output rails |
 | `rag_store.py` | PDF parsing, persisted per-thread FAISS indexes |
 | `user_memory.py` | long-term memory store, validation, recall |
 
 Importing `langchain_backend` has no side effects; the model, checkpointer and
 memory store are created on first access of `chatbot` / `memory_store`.
+
+## Agentic Tools
+
+The copilot is a general-purpose agent. All tools use free, key-less APIs.
+
+| Tool | Source | Cache |
+| --- | --- | --- |
+| `web_search` | DuckDuckGo (titles, URLs, snippets) | 10 min |
+| `news_search` | DuckDuckGo News | 10 min |
+| `fetch_url` | reads a public page as text, SSRF-safe | 1 h |
+| `calculator` | safe AST evaluator: maths, stats, finance formulas | none |
+| `get_stock_price` | Yahoo Finance chart API (Alpha Vantage fallback), draws a chart | 60 s |
+| `currency_convert` | Frankfurter (ECB rates) | 1 h |
+| `get_weather` | Open-Meteo current + 7-day forecast | 10 min |
+| `wikipedia_lookup` | Wikipedia search + summary | 1 day |
+| `datetime_tool` | now / time-zone convert / add days / days between | none |
+| `manage_notes` | personal notes shared across chats (add/delete need approval) | none |
+| `rag_tool` | the PDF attached to the chat | none |
+
+Agent behaviour:
+
+- **Tool routing**: each turn binds only tools that match the user's words
+  (`agent_tools.route_tools`), plus tools already used this turn. Fewer tool
+  schemas means fewer tokens per call and better tool choice. `TOOL_ROUTING=off` binds all.
+- **Tool gate** (per-tool guardrails, before anything runs): unknown tools,
+  oversized arguments, duplicate calls in the same turn, per-tool caps
+  (`fetch_url` 3, `web_search` 3, ...) and a parallel cap are rejected with an
+  error the model can read and recover from.
+- **Human approval**: calls that change user data pause the graph with
+  LangGraph `interrupt()`. The UI shows Approve / Decline. The run is checkpointed,
+  so the approval survives reloads. Resume with `Command(resume={"approved": True})`.
+- **Parallel execution**: approved calls run together in one `tools` step (`Send`).
+- **Output rail**: fetched text is sanitised for prompt injection and secrets, and
+  every tool result is capped (`MAX_TOOL_OUTPUT_CHARS`) before it reaches the model.
+- **Caching**: thread-safe LRU + TTL cache; errors are never cached. Cache hits show
+  as *cached* in the agent steps.
+- **Live steps in the UI**: each call appears in the status panel as it runs, and
+  stays under "Agent steps" on the answer. Stock results render as line charts.
 
 ## Guardrails
 
@@ -252,6 +296,13 @@ All optional except the API key. Set them in `.env` locally or as root-level Str
 | `GUARDRAILS_SAFETY_FALLBACK_MODEL` | `openai/gpt-oss-20b` | used when the safety model is rate-limited |
 | `GUARDRAILS_PROMPT_GUARD_THRESHOLD` | `0.9` | injection score cutoff |
 | `GUARDRAILS_MAX_INPUT_CHARS` | `6000` | message length cap |
+| `TOOL_ROUTING` | `on` | bind only relevant tools per turn |
+| `TOOL_CACHE` / `TOOL_CACHE_MAX_ENTRIES` | `on` / `512` | tool result cache |
+| `TOOLS_REQUIRE_APPROVAL` | `manage_notes` | comma list of tools that need user approval |
+| `MAX_PARALLEL_TOOL_CALLS` | `6` | calls allowed in one step |
+| `MAX_TOOL_OUTPUT_CHARS` | `6000` | cap on a tool result sent to the model |
+| `TOOL_HTTP_TIMEOUT` | `8` | seconds per external API request |
+| `ALPHAVANTAGE_API_KEY` | unset | optional stock fallback |
 
 On Streamlit Community Cloud the local disk is ephemeral: for durable chat
 history and memory use Postgres (`CHECKPOINT_BACKEND=postgres` + `DATABASE_URL`).
