@@ -12,3 +12,11 @@ __pycache__/
 
 
 .env
+# Runtime data (never commit: user accounts, chat history, memories, PDF indexes)
+data/
+auth.db
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+.streamlit/secrets.toml

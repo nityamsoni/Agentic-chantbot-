@@ -1,6 +1,40 @@
 # Resume Chat: AI Handoff
 
-Updated: 2026-10-30.
+Updated: 2026-12-12.
+
+## Latest Update: Guardrails, RAG/Memory Fixes, Production Hardening
+
+User asked to add security guardrails (NeMo if efficient), fix flaky RAG and
+memory, and make the app production grade. README sections Architecture,
+Guardrails, Long-Term Memory, RAG, Efficiency, Configuration and Security Notes
+are the current reference; they supersede older notes below where they differ.
+
+- New modules: guardrails.py (input/retrieval/output rails), rag_store.py
+  (persisted per-thread FAISS, no pickle). Backend imports without side effects.
+- Graph: START -> input_guard -> chat_node <-> tools -> output_guard -> END.
+- NeMo Guardrails evaluated and NOT used (extra LLM calls on the same 8k-TPM
+  Groq quota, heavy deps, poor fit with tool calling + streaming). Native rails
+  use Groq Prompt Guard 2 (every message) and gpt-oss-safeguard-20b (risk-gated,
+  its quota is 2000 TPM) with 429 cooldown and fail-open default.
+- RAG root causes fixed: there was no system prompt (model skipped rag_tool),
+  indexes were RAM-only, top-4 chunks could not cover a full resume.
+- Memory root causes fixed: strict regex rejected most facts, toggle reset to
+  off each session, RAM store lost on restart. Now intent-based, grounded,
+  batch save_memory(memories=[...]), SQLite/Postgres store, toggle persisted.
+- Token efficiency: old tool outputs dropped from history, history budget,
+  max_tokens cap, tool-round cap, per-user message rate limit.
+- Auth: PBKDF2 600k with rehash on login, min 8 chars, login lockout.
+- Deliberate quality/behaviour changes the user authorised by asking for
+  efficiency: history trimming (MAX_HISTORY_TOKENS), memory default on.
+- 57 tests pass (test_frontend, test_memory, test_backend). Live checks against
+  real Groq + MiniLM on scratch databases passed (RAG answer, injection block,
+  harmful block, 4-fact memory save + cross-thread recall, key redaction).
+- An earlier test run accidentally wrote to the real auth.db because the test
+  harness patched AUTH_DB_PATH by string match; it was restored from git (it was
+  unmodified at session start) and tests now use an env var plus an assertion.
+- Open: auth.db, chatbot.db-wal, chatbot.db-shm are tracked in git (likely cause
+  of the Cloud malformed-DB error). Not untracked; awaiting user decision.
+  Nothing committed or pushed.
 
 ## Latest Incident: Groq Rate Limit
 
@@ -56,8 +90,9 @@ tools remain unchanged. The earlier historical notes below predate this feature.
   persistence notice, and saved-memory toast. Sign out/in after an old session
   to receive the new authenticated memory identity.
 - Save tool requires an explicit latest-human `Remember that <exact fact>`.
-  Only six single-value categories are supported: target_role,
-  preferred_location, response_style, preferred_language, career_goal, skills.
+  Eight single-value categories are supported: name, current_employer,
+  target_role, preferred_location, response_style, preferred_language,
+  career_goal, skills. Compound requests save each fact (max 4 per message).
   Upserts use the category as a stable key; repeated values are no-ops.
 - The bounded first-person schema and conservative privacy filters reject
   sensitive markers, numbers, tokens, health/payment terms, source markers,

@@ -86,24 +86,156 @@ is retained, not replaced with a production identity provider.
 ## Test
 
 ```powershell
-.\myenv\Scripts\python.exe -m unittest test_frontend test_memory -v
+.\myenv\Scripts\python.exe -m unittest test_frontend test_memory test_backend -v
 ```
 
-The 26 tests use fake models, deterministic embeddings, and temporary account databases,
-covering registration/login, streaming, restored sources, title caching,
-clear-chat isolation, API errors, user filtering, logout, malformed sources,
-safe checkpoint-database failure handling and retry, and real SQLite saver
-selection of a fresh database without modifying a damaged file.
-Composer coverage checks inline-to-bottom placement, exactly one input, no
-duplicate first turn, continued pinning, and reset to center after clear.
-Memory tests additionally cover trusted identity, per-user CRUD isolation,
-cross-thread recall, opt-out, sensitive data, explicit user-only provenance,
-conflict replacement, recall limits, injected tool arguments, non-checkpointed
-recall prompts, store selection/startup failures, account UUID migration, and
-the sidebar controls and saved-memory notice. They make no external API calls
-and do not download embeddings. Postgres selection/setup is mocked; no real
-Postgres server was available. Live Groq, actual MiniLM memory embeddings,
-real PDF embedding, Postgres connectivity, and multi-user load require separate validation.
+57 tests, no network calls, no model downloads. Tests always use temporary
+databases (`AUTH_DB_PATH`, temp dirs) and assert they never touch the real `auth.db`.
+
+- `test_backend.py`: guardrails (redaction, heuristics, classifier verdicts,
+  fail-open/closed, risk gating, 429 cooldown, output canary), context trimming,
+  persisted RAG (real FAISS + pypdf, fake embeddings), and the compiled graph
+  (blocked input never reaches the model, RAG round trip, tool-round cap,
+  output-guard rewrite in the checkpoint, cross-thread memory, tool validation).
+- `test_memory.py`: natural "remember" requests, grounding, sensitive-data
+  rejection, single vs list categories, capacity, isolation, SQLite persistence.
+- `test_frontend.py`: auth (password policy, lockout, legacy hash upgrade),
+  persisted memory toggle, guard UI events, per-user rate limit, streaming,
+  sources, composer layout, rate-limit retry, storage errors.
+
+## Architecture
+
+```text
+START -> input_guard --blocked--> END
+              |
+              v
+          chat_node <--> tools (rag_tool, web_search, calculator, get_stock_price, save_memory)
+              |
+              v
+         output_guard -> END
+```
+
+| File | Role |
+| --- | --- |
+| `streamlit_frontend_resumechat_feature.py` | UI, auth, rate limits, streaming, memory sidebar |
+| `langchain_backend.py` | prompt, tools, context trimming, graph, checkpointer |
+| `guardrails.py` | input / retrieval / output rails |
+| `rag_store.py` | PDF parsing, persisted per-thread FAISS indexes |
+| `user_memory.py` | long-term memory store, validation, recall |
+
+Importing `langchain_backend` has no side effects; the model, checkpointer and
+memory store are created on first access of `chatbot` / `memory_store`.
+
+## Guardrails
+
+| Rail | What it does | Cost |
+| --- | --- | --- |
+| Input: local | NFKC + control-char strip, length cap, secret/card/SSN redaction, prompt-injection heuristics | ~0 ms |
+| Input: Prompt Guard 2 (`meta-llama/llama-prompt-guard-2-86m`) | injection/jailbreak score on every message | ~0.1 s, own quota |
+| Input: `openai/gpt-oss-safeguard-20b` | harmful-content policy, called **only** when a local risk lexicon matches (its quota is ~2000 TPM) | ~0.3 s, own quota |
+| Retrieval | PDF chunks and web results marked untrusted; role tokens and instruction-like lines removed | ~0 ms |
+| Execution | tool argument validation; max tool rounds per message (`MAX_TOOL_ROUNDS`) | ~0 ms |
+| Output | system-prompt canary/verbatim leak check, secret redaction; rewrites the stored answer | ~0 ms |
+
+Blocked messages are replaced in history by `[Message withheld by guardrails]`
+so they never reach the model on later turns. Redacted secrets are never stored.
+Remote classifiers run in parallel, are cached per message, have a timeout,
+and back off after HTTP 429. `GUARDRAILS_FAIL_MODE=open` (default) lets a
+message through when a classifier is unavailable (the main model still refuses
+harmful requests); `closed` blocks instead.
+
+**Why not NeMo Guardrails:** evaluated and rejected for this deployment. Its LLM
+self-check rails add one or two extra calls on the *same* Groq model quota
+(8k TPM on this tier, already the cause of 429s), it adds onnxruntime and
+fastembed to an already heavy Streamlit Cloud image, and its LangChain wrapper
+does not fit this graph's tool calling plus token streaming. The native rails
+above cover the same rail types using purpose-built classifiers on separate quotas.
+
+## Long-Term Memory
+
+Enabled by default (`MEMORY_DEFAULT_ENABLED`); the sidebar toggle is saved per
+account. Nothing is stored unless the user explicitly asks: "remember ...",
+"note that ...", "keep in mind ...", "don't forget ...", "from now on ...".
+One message can carry several facts; the model saves them all in one
+`save_memory` call.
+
+- Every content word of a saved fact must appear in the user's message
+  (typo-tolerant), so PDF, web or model text cannot be persisted.
+- Refused: credentials, ID/phone/card numbers, emails, URLs, payment, health,
+  and instruction-like text. Small numbers ("3 years") are allowed.
+- Single-value categories (name, current_role, current_employer, experience,
+  education, location, target_role, preferred_location, career_goal,
+  response_style, preferred_language) are replaced on update. List categories
+  (skills, projects, certifications, interests, note) append. Cap: 40 per user.
+- Recall injects the whole (small) profile as a non-checkpointed system
+  message. No embedding model is loaded for memory.
+- Storage: `DATABASE_URL` -> Postgres; otherwise SQLite at `MEMORY_DB_PATH`
+  (default `data/memory.db`), which survives restarts.
+- Deleting a memory does not scrub earlier chat transcripts.
+
+## RAG
+
+- PDFs parsed in memory with pypdf, with size and page caps; encrypted or scanned PDFs get a clear error.
+- Per-thread FAISS index (cosine, normalised MiniLM) saved under `RAG_DATA_DIR`
+  as raw FAISS + JSON: no pickle, safe to load. Reopening a chat after a
+  restart or in a new session finds its document again.
+- Documents up to `RAG_FULL_DOCUMENT_CHARS` (6000, a typical resume) are
+  returned whole, so "review my resume" sees everything; larger ones use top-k.
+- The system prompt tells the model which document is attached and to call
+  `rag_tool` for document questions, or to ask for an upload when none is.
+
+## Efficiency
+
+- Earlier turns are sent as user/assistant text only; old tool calls and tool
+  outputs (the largest token cost) are dropped, then the oldest turns are
+  trimmed to `MAX_HISTORY_TOKENS`. The current turn is always sent whole.
+- `GROQ_MAX_TOKENS` bounds the completion, which also lowers Groq's requested-token estimate.
+- History listing uses one indexed SQL query per user instead of scanning every checkpoint.
+- Per-user message limit (`USER_MESSAGES_PER_MINUTE`) protects the shared Groq quota.
+
+## Configuration
+
+All optional except the API key. Set them in `.env` locally or as root-level Streamlit Cloud secrets.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `GROQ_API_KEY` | required | Groq access |
+| `GROQ_MODEL` / `GROQ_TEMPERATURE` | `openai/gpt-oss-120b` / `0.7` | chat model |
+| `GROQ_MAX_TOKENS` | `2500` | completion cap |
+| `GROQ_REASONING_EFFORT` | unset | `low` / `medium` / `high` |
+| `MAX_HISTORY_TOKENS` | `3000` | history budget per call |
+| `MAX_TOOL_ROUNDS` | `4` | tool rounds per message |
+| `CHECKPOINT_BACKEND` | `sqlite` | `postgres` uses `CHECKPOINT_DATABASE_URL` or `DATABASE_URL` |
+| `CHATBOT_DB_PATH` | `chatbot.db` | SQLite chat history |
+| `DATABASE_URL` | unset | Postgres for memory (and checkpoints if selected) |
+| `MEMORY_DB_PATH` | `data/memory.db` | SQLite memory (`:memory:` = RAM only) |
+| `MEMORY_DEFAULT_ENABLED` | `true` | toggle default for accounts without a saved choice |
+| `AUTH_DB_PATH` | `auth.db` | accounts |
+| `RAG_DATA_DIR` | `data/rag` | persisted PDF indexes |
+| `RAG_TOP_K` / `RAG_FULL_DOCUMENT_CHARS` | `4` / `6000` | retrieval |
+| `RAG_MAX_PDF_MB` / `RAG_MAX_PAGES` | `15` / `200` | upload limits |
+| `USER_MESSAGES_PER_MINUTE` | `8` | per-user rate limit |
+| `GUARDRAILS_ENABLED` | `true` | master switch |
+| `GUARDRAILS_FAIL_MODE` | `open` | `closed` blocks when a classifier is down |
+| `GUARDRAILS_SAFETY_MODE` | `gated` | `always` / `off` |
+| `GUARDRAILS_PROMPT_GUARD_MODEL` / `GUARDRAILS_SAFETY_MODEL` | see above | empty string disables |
+| `GUARDRAILS_PROMPT_GUARD_THRESHOLD` | `0.9` | injection score cutoff |
+| `GUARDRAILS_MAX_INPUT_CHARS` | `6000` | message length cap |
+
+On Streamlit Community Cloud the local disk is ephemeral: for durable chat
+history and memory use Postgres (`CHECKPOINT_BACKEND=postgres` + `DATABASE_URL`).
+
+## Security Notes
+
+- Passwords: PBKDF2-SHA256 with 600k iterations; legacy or weaker hashes are
+  upgraded at the next login. Minimum 8 characters; 5 failed logins lock an
+  email for 5 minutes.
+- `auth.db`, `chatbot.db-wal` and `chatbot.db-shm` are currently **tracked in git**.
+  They are now in `.gitignore`, but ignoring does not untrack them. Committed
+  `-wal`/`-shm` files next to an ignored `chatbot.db` are a likely cause of the
+  Cloud "database disk image is malformed" error. Untrack them with
+  `git rm --cached auth.db chatbot.db-wal chatbot.db-shm`, and treat the committed
+  `auth.db` (emails, phones, password hashes) as exposed in git history.
 
 ## Groq Rate Limits And Retry
 
@@ -133,123 +265,6 @@ longer offered another memory save for that turn. A new human message enables
 the memory tool again. No model, temperature, chunking, retrieval, full-history,
 or provider-plan changes were made. Lowering history/token budgets or changing
 models still requires user approval. Existing checkpoint corruption is separate.
-
-## Opt-In Long-Term Memory
-
-The sidebar **Memory > Enable memory** toggle defaults to off for each login
-session. It controls automatic saving and recall, not access to management:
-you can still inspect, edit, delete, or clear your stored memories while off.
-Disabling does not erase existing memories. Signing out clears session state;
-creating or clearing a conversation does not clear cross-thread memories.
-
-The compiled graph receives a LangGraph `BaseStore` alongside the existing
-checkpointer. Memories live in `("memories", user_id)`. Here `user_id` is a
-server-generated UUID stored in the authenticated account's `memory_user_id`
-column, not a model argument or text extracted from a prompt. Existing accounts
-are backfilled once without changing their IDs, passwords, or chat threads.
-Sessions signed in before this update must sign out and back in to enable memory.
-UUIDs prevent a freshly recreated SQLite account database from inheriting
-Postgres memories belonging to a previous account with the same numeric ID.
-Preserve the auth database/identity mapping if you need continued access to
-persisted memories; it remains a local database, not a production identity provider.
-
-### Storage And Dependencies
-
-If `DATABASE_URL` is unset, the app uses an indexed `InMemoryStore`: shared across
-threads in the same process but lost on restart. A configured `DATABASE_URL`
-selects `PostgresStore`, runs its setup migrations, and requires a PostgreSQL
-server with `pgvector` available and suitable extension/table permissions.
-Use an existing or self-hosted server; this code provisions no paid service.
-Set the connection string privately in your environment or root-level Cloud
-Secrets. Do not paste it into chat or commit it. Reboot after changing it.
-Configured Postgres failures do not silently downgrade to RAM. Store choice is
-logged as `memory_store=postgres` or `memory_store=in_memory` without the URL.
-
-New direct requirement specifications are:
-
-```text
-langgraph-checkpoint-postgres>=3.0.0
-psycopg[binary,pool]>=3.2.0
-```
-
-The latter installs `psycopg`, its `psycopg-binary` wheel, and `psycopg-pool`.
-Existing MiniLM embeddings are reused; the semantic index is 384-dimensional
-and indexes only the `fact` field. No additional embedding model or API is used.
-This Postgres store does not replace or repair the SQLite chat checkpointer.
-
-### Saving And Conflicts
-
-To make provenance strict, saving requires a latest user message of the form
-`Remember that <one first-person fact>`. The tool must quote that fact exactly
-(case and trailing full stop aside). It cannot supply identity or source text:
-LangGraph injects trusted config, state messages, and the store. A tool-only,
-PDF, web, quoted, paraphrased, or inferred claim is not a valid source.
-
-Supported single-value categories and example facts:
-
-| Category | Example |
-| --- | --- |
-| `target_role` | My target role is GenAI Engineer |
-| `preferred_location` | My preferred location is Pune |
-| `response_style` | I prefer concise answers |
-| `preferred_language` | My preferred language is English |
-| `career_goal` | My career goal is building useful products |
-| `skills` | My skills are Python and SQL |
-
-Each category has one stable key per user. Repeating an identical fact is a
-no-op; a changed fact replaces the value in that category rather than adding
-a conflicting duplicate. The skills category represents the whole declared
-skill set; include all skills you want retained when replacing it. This is a
-deliberately bounded profile, not an unrestricted autobiography or automatic
-fact extractor. Arbitrary categories and paraphrasing are not supported.
-
-Before each enabled model call, the latest human message is used to retrieve
-up to four semantic matches in that user's namespace. They are injected under
-**Known about the user** as profile data, not instructions. The recall message
-is not appended to checkpointed state. Existing model/tool outputs are not
-automatically saved. The sidebar lists the stored facts, supports edits and
-deletes, and requires confirmation for Clear all; a toast confirms saved memory.
-
-### Privacy Boundaries
-
-Writes and sidebar edits use the same conservative validation before indexing:
-short first-person category-matched statements only; no numbers, identifiers,
-credential markers, common health/payment terms, URLs, email addresses, control
-characters, quoted document markers, or instruction-like text. This rejects
-some harmless facts too, such as numeric software versions or healthcare roles.
-Filtering is deterministic defense in depth, not a guarantee of understanding
-every secret or medical phrase in every language. Do not submit sensitive data.
-
-These filters govern the new memory store. Existing chat checkpoints still
-contain chat messages; deleting a memory does not scrub previous conversations,
-old model answers, database backups, or previously saved chat tool outputs.
-Disabling memory prevents new recall/saves but does not make earlier messages
-in the current thread disappear. Verify forgetting behavior in a fresh thread.
-
-### Manual Two-Thread Verification
-
-1. Restart the updated app, sign in, and enable Memory. In thread A send:
-  `Remember that My target role is GenAI Engineer`.
-  Confirm the Memory saved toast and the target-role entry in the sidebar.
-2. Click New conversation to create thread B, leaving memory enabled. Ask:
-  `What is my target role?` It should recall GenAI Engineer. Server logs should
-  include `memory_recall_seconds`. A missing toast is not proof of a save;
-  check the list because the LLM must actually invoke the tool.
-3. In B send `Remember that My target role is Data Engineer`. The sidebar
-  should show one target-role entry, not two. A fresh third thread should use
-  Data Engineer rather than the old value.
-4. Edit or delete the entry in the sidebar and verify in another fresh thread.
-  Clear all requires the confirmation checkbox. Disable memory and verify no
-  memory recall/save occurs in a new thread.
-5. Sign out and sign in as a different account. Enable Memory: the first
-  account's list and target role must not appear. Edits/deletes must affect
-  only this second account.
-6. With dummy, never-real values, request saving a password, identifier, or
-  health fact. Confirm no corresponding item appears. Uploading a PDF or
-  receiving web/tool output alone must not create memories.
-7. Local RAM mode: restart and confirm memory is gone. Postgres mode: restart,
-  sign into the same preserved account, enable memory, and confirm retained
-  items. This persistence check needs your own configured Postgres server.
 
 ## Cloud SQLite Errors
 

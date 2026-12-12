@@ -4,10 +4,14 @@ import json
 import logging
 import os
 import sqlite3
+import threading
 import uuid
+from collections import deque
 from contextlib import closing
-from time import perf_counter, time
+from time import monotonic, perf_counter, time
 from typing import Any, Iterator
+
+import re
 
 import streamlit as st
 from groq import RateLimitError
@@ -23,8 +27,14 @@ st.set_page_config(
     layout="wide", initial_sidebar_state="expanded",
 )
 
-AUTH_DB_PATH = "auth.db"
+AUTH_DB_PATH = os.getenv("AUTH_DB_PATH", "auth.db")
 HISTORY_REFRESH_SECONDS = 30
+PBKDF2_ITERATIONS = 600_000
+MIN_PASSWORD_LENGTH = 8
+MAX_LOGIN_FAILURES = 5
+LOGIN_LOCK_SECONDS = 300
+USER_MESSAGES_PER_MINUTE = int(os.getenv("USER_MESSAGES_PER_MINUTE", "8"))
+MEMORY_DEFAULT_ENABLED = os.getenv("MEMORY_DEFAULT_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
 SUGGESTED_PROMPTS = [
     "Review my resume for a GenAI Engineer role",
     "Summarize the skills section",
@@ -42,9 +52,43 @@ def load_backend() -> Any:
     return langchain_backend
 
 
+class SlidingWindowLimiter:
+    """Process-wide per-key limiter shared by every session (login and chat throttling)."""
+
+    def __init__(self) -> None:
+        self._events: dict[str, deque] = {}
+        self._lock = threading.Lock()
+
+    def hit(self, key: str, limit: int, window: float, *, record: bool = True) -> float:
+        """Return seconds to wait (0 = allowed). Records the event when allowed and record=True."""
+        now = monotonic()
+        with self._lock:
+            events = self._events.setdefault(key, deque())
+            while events and now - events[0] > window:
+                events.popleft()
+            if len(events) >= limit:
+                return window - (now - events[0])
+            if record:
+                events.append(now)
+            return 0.0
+
+    def reset(self, key: str) -> None:
+        with self._lock:
+            self._events.pop(key, None)
+
+
+@st.cache_resource(show_spinner=False)
+def get_limiter() -> SlidingWindowLimiter:
+    return SlidingWindowLimiter()
+
+
+def auth_connection() -> sqlite3.Connection:
+    return sqlite3.connect(AUTH_DB_PATH, timeout=30)
+
+
 def init_auth_db() -> None:
     """Create the existing local account table if needed."""
-    with closing(sqlite3.connect(AUTH_DB_PATH)) as conn:
+    with closing(auth_connection()) as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -56,6 +100,8 @@ def init_auth_db() -> None:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
         if "memory_user_id" not in columns:
             conn.execute("ALTER TABLE users ADD COLUMN memory_user_id TEXT")
+        if "memory_enabled" not in columns:
+            conn.execute("ALTER TABLE users ADD COLUMN memory_enabled INTEGER")
         for (user_id,) in conn.execute("SELECT id FROM users WHERE memory_user_id IS NULL").fetchall():
             conn.execute("UPDATE users SET memory_user_id = ? WHERE id = ? AND memory_user_id IS NULL",
                          (str(uuid.uuid4()), user_id))
@@ -69,8 +115,14 @@ def normalize_email(email: str) -> str:
 
 def hash_password(password: str) -> str:
     salt = os.urandom(16)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 100000)
-    return f"pbkdf2_sha256$100000${salt.hex()}${digest.hex()}"
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS)
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt.hex()}${digest.hex()}"
+
+
+def needs_rehash(stored_hash: str) -> bool:
+    """Legacy SHA-256 or low-iteration hashes are upgraded after a successful login."""
+    parts = stored_hash.split("$")
+    return len(parts) != 4 or parts[0] != "pbkdf2_sha256" or not parts[1].isdigit() or int(parts[1]) < PBKDF2_ITERATIONS
 
 
 def verify_password(password: str, stored_hash: str) -> bool:
@@ -91,14 +143,18 @@ def register_user(name: str, email: str, phone: str, password: str) -> tuple[boo
     name, email, phone = name.strip(), normalize_email(email), phone.strip()
     if not name:
         return False, "Name is required."
-    if "@" not in email or "." not in email:
+    if len(name) > 100:
+        return False, "Name is too long."
+    if len(email) > 254 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
         return False, "Enter a valid email."
-    if len(phone) < 7:
+    if not re.fullmatch(r"\+?[0-9 ()\-]{7,20}", phone):
         return False, "Enter a valid phone number."
-    if len(password) < 6:
-        return False, "Password must be at least 6 characters."
+    if len(password) < MIN_PASSWORD_LENGTH or len(password) > 128:
+        return False, f"Password must be {MIN_PASSWORD_LENGTH}-128 characters."
+    if password.casefold() in {email.casefold(), name.casefold()}:
+        return False, "Password must not match your name or email."
     try:
-        with closing(sqlite3.connect(AUTH_DB_PATH)) as conn:
+        with closing(auth_connection()) as conn:
             conn.execute(
                 "INSERT INTO users (name, email, phone, password_hash, memory_user_id) VALUES (?, ?, ?, ?, ?)",
                 (name, email, phone, hash_password(password), str(uuid.uuid4())),
@@ -110,14 +166,51 @@ def register_user(name: str, email: str, phone: str, password: str) -> tuple[boo
 
 
 def authenticate_user(email: str, password: str) -> dict[str, Any] | None:
-    with closing(sqlite3.connect(AUTH_DB_PATH)) as conn:
+    email = normalize_email(email)
+    with closing(auth_connection()) as conn:
         row = conn.execute(
-            "SELECT id, name, email, phone, password_hash, memory_user_id FROM users WHERE email = ?",
-            (normalize_email(email),),
+            "SELECT id, name, email, phone, password_hash, memory_user_id, memory_enabled FROM users WHERE email = ?",
+            (email,),
         ).fetchone()
-    if row is None or not verify_password(password, row[4]):
-        return None
-    return dict(zip(("id", "name", "email", "phone", "memory_user_id"), (*row[:4], row[5])))
+        if row is None or not verify_password(password, row[4]):
+            return None
+        if needs_rehash(row[4]):
+            conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(password), row[0]))
+            conn.commit()
+    memory_enabled = MEMORY_DEFAULT_ENABLED if row[6] is None else bool(row[6])
+    return dict(zip(("id", "name", "email", "phone", "memory_user_id", "memory_enabled"),
+                    (*row[:4], row[5], memory_enabled)))
+
+
+def login(email: str, password: str) -> tuple[dict[str, Any] | None, str]:
+    """Authenticate with per-email lockout after repeated failures."""
+    key = f"login:{normalize_email(email)}"
+    limiter = get_limiter()
+    wait = limiter.hit(key, MAX_LOGIN_FAILURES, LOGIN_LOCK_SECONDS, record=False)
+    if wait > 0:
+        return None, f"Too many failed attempts. Try again in {int(wait // 60) + 1} minutes."
+    user = authenticate_user(email, password)
+    if user is None:
+        limiter.hit(key, MAX_LOGIN_FAILURES, LOGIN_LOCK_SECONDS)
+        logger.info("login_failed")
+        return None, "Invalid email or password."
+    limiter.reset(key)
+    return user, ""
+
+
+def save_memory_preference() -> None:
+    """Persist the sidebar memory toggle so it survives sign-out and restarts."""
+    user = st.session_state.get("auth_user")
+    if not user:
+        return
+    enabled = st.session_state.get("memory_enabled") is True
+    user["memory_enabled"] = enabled
+    try:
+        with closing(auth_connection()) as conn:
+            conn.execute("UPDATE users SET memory_enabled = ? WHERE id = ?", (int(enabled), user["id"]))
+            conn.commit()
+    except sqlite3.Error:
+        logger.exception("memory_preference_save_failed")
 
 
 def render_auth() -> None:
@@ -143,11 +236,12 @@ def render_auth() -> None:
                     password = st.text_input("Password", type="password")
                     submitted = st.form_submit_button("Sign in", use_container_width=True)
                 if submitted:
-                    user = authenticate_user(email, password)
+                    user, problem = login(email, password)
                     if user:
                         st.session_state.auth_user = user
+                        st.session_state.memory_enabled = user["memory_enabled"]
                         st.rerun()
-                    st.error("Invalid email or password.")
+                    st.error(problem)
 
 
 def user_thread_prefix(user_id: int) -> str:
@@ -249,7 +343,9 @@ def sync_threads(user_id: int, force: bool = False) -> None:
     now = perf_counter()
     if not force and now - st.session_state.get("threads_refreshed", -float("inf")) < HISTORY_REFRESH_SECONDS:
         return
-    for thread_id in sorted(backend.retrive_threads()):
+    lister = getattr(backend, "list_user_threads", None)
+    threads = lister(user_thread_prefix(user_id)) if lister else sorted(backend.retrive_threads())
+    for thread_id in threads:
         if is_user_thread(thread_id, user_id) and thread_id not in st.session_state.chat_thread:
             st.session_state.chat_thread.append(thread_id)
     st.session_state.threads_refreshed = now
@@ -283,8 +379,9 @@ def render_sidebar(user: dict[str, Any]) -> None:
             st.toggle("Timing details", key="show_timings")
         render_memory(user)
         with st.expander("About"):
-            st.caption("Groq | LangGraph | MiniLM | FAISS")
-            st.caption("Chat history is stored locally. PDF indexes stay in server memory and must be uploaded again after a restart.")
+            st.caption("Groq | LangGraph | MiniLM | FAISS | Guardrails")
+            st.caption("Messages pass input and output safety checks. PDF indexes are saved per chat; "
+                       "on hosts with ephemeral storage they may need re-uploading after a redeploy.")
         st.divider()
         heading, refresh = st.columns([4, 1])
         heading.subheader("History")
@@ -308,13 +405,15 @@ def render_memory(user: dict[str, Any]) -> None:
     if st.session_state.get("memory_notice"):
         st.toast(st.session_state.pop("memory_notice"))
     with st.expander("Memory"):
-        st.toggle("Enable memory", key="memory_enabled", disabled=not bool(user.get("memory_user_id")))
+        st.toggle("Enable memory", key="memory_enabled", disabled=not bool(user.get("memory_user_id")),
+                  on_change=save_memory_preference,
+                  help="Say 'remember ...' in chat to save a fact. Saved facts are shared across your conversations.")
         if not user.get("memory_user_id"):
             st.caption("Sign out and sign in again to enable memory.")
             return
         store = backend.memory_store
         st.caption("Temporary memory · resets on server restart" if isinstance(store, InMemoryStore)
-                   else "Postgres memory")
+                   else "Persistent memory")
         config = build_config(st.session_state.thread_id)
         try:
             memories = list_memories(store, config)
@@ -348,6 +447,20 @@ def render_memory(user: dict[str, Any]) -> None:
             st.error("Memory storage is unavailable. Try again later.")
 
 
+def document_info(thread_id: str) -> dict[str, Any] | None:
+    """Session cache first, then the backend's persisted index (survives restarts and new sessions)."""
+    doc = st.session_state.ingested_docs.get(thread_id)
+    if doc is None and hasattr(backend, "get_document_info"):
+        try:
+            doc = backend.get_document_info(thread_id)
+        except Exception:
+            logger.exception("document_info_failed")
+            doc = None
+        if doc:
+            st.session_state.ingested_docs[thread_id] = doc
+    return doc
+
+
 def ingest_uploaded_file(uploaded_file: Any, thread_id: str) -> None:
     """Index changed content once per thread, not merely once per filename."""
     data = uploaded_file.getvalue()
@@ -359,12 +472,21 @@ def ingest_uploaded_file(uploaded_file: Any, thread_id: str) -> None:
     with st.status("Indexing PDF...", expanded=False) as status:
         try:
             summary = backend.ingest_pdf(data, thread_id, uploaded_file.name)
-        except Exception:
+        except Exception as error:
             status.update(label="PDF could not be indexed", state="error")
+            if isinstance(error, ValueError):
+                raise PdfRejected(str(error)) from None
             raise
         st.session_state.ingested_docs[thread_id] = {"digest": digest, **summary}
         status.update(label="PDF ready", state="complete")
     logger.info("ingestion_seconds=%.3f", perf_counter() - started)
+
+
+class PdfRejected(Exception):
+    """A PDF failed validation; the message is safe to show."""
+
+
+GUARD_NODES = {"input_guard", "output_guard"}
 
 
 def stream_answer(user_input: str, thread_id: str, *, resume: bool = False) -> dict[str, Any]:
@@ -376,7 +498,9 @@ def stream_answer(user_input: str, thread_id: str, *, resume: bool = False) -> d
     memory_saved = False
     memory_problem = ""
     failure: dict[str, Any] = {}
-    status = st.status("Thinking...", expanded=False)
+    guard: dict[str, Any] = {}
+    status = st.status("Checking message..." if not resume else "Thinking...", expanded=False)
+    answer_box = st.empty()
 
     def tokens() -> Iterator[str]:
         nonlocal first_token, memory_saved, memory_problem
@@ -385,8 +509,23 @@ def stream_answer(user_input: str, thread_id: str, *, resume: bool = False) -> d
             config=build_config(thread_id), stream_mode=["messages", "updates"],
         ):
             if mode == "updates":
-                for update in event.values():
+                for node, update in event.items():
                     if not isinstance(update, dict):
+                        continue
+                    if node == "input_guard":
+                        for message in update.get("messages", []):
+                            if isinstance(message, AIMessage) and message.content:
+                                guard.update(blocked=True, reason=message.content)
+                                answer_parts.append(message.content)
+                                yield message.content
+                            elif isinstance(message, HumanMessage) and message.additional_kwargs.get("redacted"):
+                                guard.update(redacted=message.content)
+                        status.update(label="Thinking...")
+                        continue
+                    if node == "output_guard":
+                        for message in update.get("messages", []):
+                            if isinstance(message, AIMessage):
+                                guard.update(replaced=message.content)
                         continue
                     for message in update.get("messages", []):
                         if isinstance(message, AIMessage) and message.tool_calls:
@@ -400,7 +539,11 @@ def stream_answer(user_input: str, thread_id: str, *, resume: bool = False) -> d
                                     result = {"saved": False, "error": "The save request was invalid."}
                                 if isinstance(result, dict) and result.get("saved") is True:
                                     memory_saved = True
-                                    st.session_state.memory_notice = "Memory saved"
+                                    items = result.get("results") if isinstance(result.get("results"), list) else []
+                                    saved_count = sum(1 for r in items if isinstance(r, dict) and r.get("saved")) or 1
+                                    skipped = [r.get("error") for r in items if isinstance(r, dict) and r.get("error")]
+                                    st.session_state.memory_notice = (
+                                        f"Memory saved ({saved_count})" + (f" · not saved: {skipped[0]}" if skipped else ""))
                                 elif isinstance(result, dict) and result.get("error"):
                                     memory_problem = str(result["error"])
                                     st.session_state.memory_notice = f"Not saved: {memory_problem}"
@@ -411,6 +554,9 @@ def stream_answer(user_input: str, thread_id: str, *, resume: bool = False) -> d
                             status.update(label="Preparing answer...")
             else:
                 message, metadata = event
+                node = metadata.get("langgraph_node") if isinstance(metadata, dict) else None
+                if node in GUARD_NODES:
+                    continue
                 if isinstance(message, AIMessage) and isinstance(message.content, str) and message.content:
                     if first_token is None:
                         first_token = perf_counter() - started
@@ -420,14 +566,20 @@ def stream_answer(user_input: str, thread_id: str, *, resume: bool = False) -> d
 
     error = False
     try:
-        st.write_stream(tokens())
-        if answer_parts:
+        with answer_box:
+            st.write_stream(tokens())
+        if guard.get("replaced") is not None:
+            answer_parts[:] = [guard["replaced"]]
+            answer_box.markdown(guard["replaced"])
+        if guard.get("blocked"):
+            status.update(label="Blocked by guardrails", state="error")
+        elif answer_parts:
             status.update(label="Complete", state="complete")
         else:
             error = True
             status.update(label="No answer received", state="error")
             if memory_problem:
-                failure = {"error_message": f"Memory was not saved: {memory_problem} Rephrase it as a single 'Remember that ...' request."}
+                failure = {"error_message": f"Memory was not saved: {memory_problem} Try again with a short request such as 'Remember that my target role is Data Engineer'."}
             else:
                 st.warning("No answer text was returned. Please try a new conversation.")
     except Exception as failure_error:
@@ -446,7 +598,8 @@ def stream_answer(user_input: str, thread_id: str, *, resume: bool = False) -> d
     logger.info("total_response_seconds=%.3f success=%s", total, not error)
     return {"role": "assistant", "content": "".join(answer_parts), "sources": sources,
             "timing": {"first_token": first_token, "total": total}, "error": error,
-            "memory_saved": memory_saved, "memory_problem": memory_problem, **failure}
+            "memory_saved": memory_saved, "memory_problem": memory_problem,
+            "guard_blocked": bool(guard.get("blocked")), "redacted_input": guard.get("redacted"), **failure}
 
 
 def render_answer_details(message: dict[str, Any], *, allow_retry: bool = False) -> None:
@@ -491,7 +644,7 @@ def render_chat() -> None:
         with st.container(width=900):
             st.title(APP_TITLE)
             st.caption(APP_SUBTITLE)
-            doc = st.session_state.ingested_docs.get(thread_id)
+            doc = document_info(thread_id)
             doc_status = st.empty()
             doc_status.caption(f"{doc['filename']} | {doc['documents']} pages" if doc else "No PDF attached")
             welcome = st.empty()
@@ -535,6 +688,9 @@ def render_chat() -> None:
         try:
             with turn:
                 ingest_uploaded_file(files[0], thread_id)
+        except PdfRejected as rejected:
+            turn.error(str(rejected))
+            return
         except Exception:
             logger.exception("pdf_ingestion_failed")
             turn.error("Could not read this PDF. Use an unencrypted PDF with selectable text and try again.")
@@ -545,6 +701,11 @@ def render_chat() -> None:
     if not text:
         turn.info("Enter a message or attach a PDF.")
         return
+    user = st.session_state.auth_user
+    wait = get_limiter().hit(f"chat:{user['id']}", USER_MESSAGES_PER_MINUTE, 60)
+    if wait > 0:
+        turn.warning(f"You're sending messages too quickly. Wait {int(wait) + 1} seconds and try again.")
+        return
     welcome.empty()
     history.append({"role": "user", "content": text})
     with turn:
@@ -553,9 +714,13 @@ def render_chat() -> None:
         with st.chat_message("assistant"):
             answer = stream_answer(text, thread_id)
             render_answer_details(answer)
+    if answer.get("redacted_input"):
+        history[-1]["content"] = answer["redacted_input"]
+        st.session_state.memory_notice = "Sensitive values in your message were redacted"
     history.append(answer)
     st.session_state.thread_titles.setdefault(thread_id, text[:40])
-    if not had_history or answer.get("memory_saved") or answer.get("memory_problem") or answer.get("error_kind") == "rate_limit":
+    if (not had_history or answer.get("memory_saved") or answer.get("memory_problem")
+            or answer.get("redacted_input") or answer.get("error_kind") == "rate_limit"):
         st.rerun()
 
 
@@ -575,7 +740,8 @@ def main() -> None:
         return
     user = st.session_state.auth_user
     for key, default in {"chat_thread": [], "thread_titles": {}, "ingested_docs": {},
-                         "message_history": [], "show_timings": False, "memory_enabled": False}.items():
+                         "message_history": [], "show_timings": False,
+                         "memory_enabled": user.get("memory_enabled", MEMORY_DEFAULT_ENABLED) is True}.items():
         st.session_state.setdefault(key, default)
     try:
         sync_threads(user["id"])
