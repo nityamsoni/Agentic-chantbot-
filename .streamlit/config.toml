@@ -1,13 +1,30 @@
 [theme]
 base = "light"
-primaryColor = "#087F72"
-backgroundColor = "#FFFFFF"
-secondaryBackgroundColor = "#F3F5F5"
-textColor = "#202627"
-font = "sans serif"
+primaryColor = "#0F766E"
+backgroundColor = "#FBFAF7"
+secondaryBackgroundColor = "#F2F0EA"
+textColor = "#14201F"
+linkColor = "#0F766E"
+borderColor = "#E7E4DC"
+showWidgetBorder = true
+baseRadius = "10px"
+buttonRadius = "10px"
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+headingFont = "Fraunces:https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600&display=swap"
+codeFont = "JetBrains Mono:https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&display=swap"
+baseFontSize = 15
+
+[theme.sidebar]
+backgroundColor = "#F4F2EC"
+secondaryBackgroundColor = "#ECE9E1"
+borderColor = "#E3DFD5"
+
 [server]
 maxUploadSize = 15
 enableXsrfProtection = true
 
 [browser]
 gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"

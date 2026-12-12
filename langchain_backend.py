@@ -54,6 +54,33 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 
 
+def configure_tracing() -> bool:
+    """Make LangSmith traces safe: secrets are redacted before any run is uploaded.
+
+    Graph node inputs contain the user's raw message (the input guard redacts it
+    only after it runs), so without this a pasted API key would land in LangSmith.
+    Returns True when tracing is enabled.
+    """
+    try:
+        from langsmith import Client
+        from langsmith import configure as configure_langsmith
+        from langsmith.anonymizer import create_anonymizer
+        from langsmith.utils import tracing_is_enabled
+    except ImportError:  # pragma: no cover - langsmith ships with langchain
+        return False
+    if not tracing_is_enabled():
+        return False
+    from guardrails import redact_sensitive
+
+    configure_langsmith(client=Client(anonymizer=create_anonymizer(lambda text, _path: redact_sensitive(text)[0])))
+    logger.info("langsmith_tracing=enabled redaction=on project=%s",
+                os.getenv("LANGSMITH_PROJECT") or os.getenv("LANGCHAIN_PROJECT") or "default")
+    return True
+
+
+TRACING_ENABLED = configure_tracing()
+
+
 # ---------------------------------------------------------------------------
 # Settings
 # ---------------------------------------------------------------------------

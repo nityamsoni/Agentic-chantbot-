@@ -40,6 +40,176 @@ from user_memory import list_memories, list_episodes, edit_memory, delete_memory
 
 APP_TITLE = "Agentic RAG Chatbot"
 APP_SUBTITLE = "Long-Term Memory"
+BRAND = "Resume Copilot"
+AVATARS = {"assistant": ":material/auto_awesome:", "user": ":material/person:"}
+
+APP_CSS = """
+<style>
+:root {
+  --ink: #14201F; --muted: #5E6B69; --faint: #8A9592;
+  --paper: #FBFAF7; --card: #FFFFFF; --line: #E7E4DC; --line-strong: #D9D4C8;
+  --accent: #0F766E; --accent-deep: #0B4F4A; --accent-soft: #E7F3F0; --glow: #5EEAD4;
+  --shadow-sm: 0 1px 2px rgba(20, 32, 31, .05);
+  --shadow-md: 0 1px 2px rgba(20, 32, 31, .04), 0 8px 24px -8px rgba(20, 32, 31, .12);
+  --shadow-lg: 0 2px 4px rgba(20, 32, 31, .04), 0 24px 48px -16px rgba(11, 79, 74, .22);
+}
+
+/* Chrome */
+header[data-testid="stHeader"] { background: transparent; }
+[data-testid="stDecoration"], [data-testid="stStatusWidget"] { display: none; }
+[data-testid="stMainBlockContainer"] { padding-top: 2.2rem; padding-bottom: 6rem; }
+::selection { background: #CDEDE7; }
+
+/* Typography */
+h1, h2, h3 { letter-spacing: -0.02em; color: var(--ink); }
+[data-testid="stCaptionContainer"] { color: var(--muted); }
+
+/* Buttons */
+.stButton button, .stFormSubmitButton button {
+  font-weight: 500; transition: transform .12s ease, box-shadow .2s ease, background .2s ease, border-color .2s ease;
+}
+.stButton button:hover, .stFormSubmitButton button:hover { transform: translateY(-1px); }
+.stButton button:active, .stFormSubmitButton button:active { transform: translateY(0); }
+[data-testid="stBaseButton-primary"], [data-testid="stBaseButton-primaryFormSubmit"] {
+  background: linear-gradient(180deg, #13877E 0%, var(--accent) 100%);
+  border: 1px solid var(--accent-deep); box-shadow: 0 1px 0 rgba(255,255,255,.18) inset, var(--shadow-sm);
+}
+[data-testid="stBaseButton-primary"]:hover, [data-testid="stBaseButton-primaryFormSubmit"]:hover {
+  box-shadow: 0 1px 0 rgba(255,255,255,.18) inset, 0 6px 16px -6px rgba(15,118,110,.55);
+}
+button:focus-visible, input:focus-visible, textarea:focus-visible {
+  outline: 2px solid var(--glow) !important; outline-offset: 2px;
+}
+
+/* Inputs */
+[data-testid="stTextInputRootElement"], [data-testid="stNumberInputContainer"] {
+  background: var(--card); transition: border-color .2s ease, box-shadow .2s ease;
+}
+[data-testid="stTextInputRootElement"]:focus-within {
+  border-color: var(--accent); box-shadow: 0 0 0 4px rgba(15,118,110,.12);
+}
+
+/* Forms and expanders as cards */
+[data-testid="stForm"] {
+  background: var(--card); border: 1px solid var(--line); border-radius: 16px;
+  box-shadow: var(--shadow-md); padding: 1.6rem 1.6rem 1.2rem;
+}
+[data-testid="stExpander"] details {
+  background: var(--card); border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow-sm);
+}
+[data-testid="stExpander"] summary { font-weight: 500; }
+
+/* Sidebar */
+[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] { padding-top: 1rem; }
+[data-testid="stSidebar"] [data-testid="stBaseButton-secondary"] {
+  background: transparent; border-color: transparent; justify-content: flex-start; color: var(--ink);
+}
+[data-testid="stSidebar"] [data-testid="stBaseButton-secondary"]:hover {
+  background: rgba(20,32,31,.05); border-color: transparent; transform: none;
+}
+[data-testid="stSidebar"] [data-testid="stBaseButton-secondary"] p {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: left;
+}
+[data-testid="stSidebar"] [data-testid="stForm"] { padding: .8rem; box-shadow: none; }
+[data-testid="stSidebar"] hr { margin: .8rem 0; border-color: var(--line); }
+
+/* Chat */
+[data-testid="stChatMessage"] { background: transparent; padding: .6rem .2rem; gap: .9rem; }
+[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) {
+  background: var(--card); border: 1px solid var(--line); border-radius: 16px;
+  padding: .75rem 1rem; box-shadow: var(--shadow-sm);
+}
+[data-testid="stChatMessageAvatarAssistant"] {
+  background: linear-gradient(135deg, var(--accent) 0%, var(--accent-deep) 100%); color: #fff; border-radius: 10px;
+}
+[data-testid="stChatMessageAvatarUser"] { background: #EFE8DA; color: var(--ink); border-radius: 10px; }
+[data-testid="stChatMessageContent"] p, [data-testid="stChatMessageContent"] li { line-height: 1.7; }
+[data-testid="stChatMessageContent"] code { border-radius: 6px; }
+[data-testid="stChatInput"] {
+  border-radius: 18px; box-shadow: var(--shadow-lg); border: 1px solid var(--line-strong); background: var(--card);
+}
+[data-testid="stChatInput"]:focus-within { border-color: var(--accent); }
+[data-testid="stBottomBlockContainer"] { background: linear-gradient(180deg, rgba(251,250,247,0) 0%, var(--paper) 30%); }
+[data-testid="stToast"] { border-radius: 12px; box-shadow: var(--shadow-lg); }
+
+/* Custom blocks */
+.rc-brand { display: flex; align-items: center; gap: .6rem; font-weight: 600; color: var(--ink); }
+.rc-mark {
+  width: 30px; height: 30px; border-radius: 9px; display: grid; place-items: center; color: #fff; font-size: 15px;
+  background: conic-gradient(from 210deg, var(--accent-deep), var(--accent), #2BB3A3, var(--accent-deep));
+  box-shadow: 0 4px 12px -4px rgba(15,118,110,.6);
+}
+.rc-brand small { display: block; font-weight: 400; color: var(--faint); font-size: .75rem; letter-spacing: .02em; }
+.rc-user { display: flex; align-items: center; gap: .65rem; padding: .55rem .6rem; border-radius: 12px;
+  background: var(--card); border: 1px solid var(--line); margin: .9rem 0 .7rem; }
+.rc-avatar { width: 32px; height: 32px; border-radius: 50%; display: grid; place-items: center;
+  background: #EFE8DA; color: var(--accent-deep); font-weight: 600; font-size: .8rem; }
+.rc-user b { display: block; font-size: .88rem; color: var(--ink); line-height: 1.2; }
+.rc-user span { font-size: .74rem; color: var(--faint); }
+.rc-label { font-size: .7rem; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: var(--faint);
+  margin: .2rem 0 .3rem .2rem; }
+
+.rc-topbar { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: .4rem; }
+.rc-chip { display: inline-flex; align-items: center; gap: .4rem; padding: .3rem .7rem; border-radius: 999px;
+  font-size: .78rem; color: var(--muted); background: var(--card); border: 1px solid var(--line); }
+.rc-chip.on { color: var(--accent-deep); background: var(--accent-soft); border-color: #CBE6E0; }
+.rc-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); }
+.rc-chip.on .rc-dot { background: var(--accent); box-shadow: 0 0 0 3px rgba(15,118,110,.15); }
+
+.rc-hero { text-align: center; margin: 1.5rem 0 1.4rem; animation: rc-rise .5s ease both; }
+.rc-hero h1 { font-family: "Fraunces", Georgia, serif; font-weight: 500; font-size: clamp(2rem, 4vw, 2.7rem);
+  margin: 0 0 .4rem; line-height: 1.15; }
+.rc-hero h1 em { font-style: italic; color: var(--accent); }
+.rc-hero p { color: var(--muted); margin: 0; font-size: 1rem; }
+
+/* Auth */
+.rc-auth-panel { position: relative; overflow: hidden; border-radius: 22px; padding: 2.4rem 2.2rem; min-height: 560px;
+  color: #E9F5F2; display: flex; flex-direction: column; justify-content: space-between;
+  background:
+    radial-gradient(120% 80% at 100% 0%, rgba(94,234,212,.28) 0%, rgba(94,234,212,0) 55%),
+    radial-gradient(90% 70% at 0% 100%, rgba(244,233,216,.18) 0%, rgba(244,233,216,0) 60%),
+    linear-gradient(160deg, #0E5C56 0%, #0B3F3B 100%);
+  box-shadow: var(--shadow-lg); animation: rc-rise .6s ease both; }
+.rc-auth-panel::after { content: ""; position: absolute; inset: 0; pointer-events: none; opacity: .5;
+  background-image: linear-gradient(rgba(255,255,255,.05) 1px, transparent 1px),
+                    linear-gradient(90deg, rgba(255,255,255,.05) 1px, transparent 1px);
+  background-size: 28px 28px; mask-image: radial-gradient(80% 60% at 70% 20%, #000 0%, transparent 75%); }
+.rc-auth-panel > * { position: relative; z-index: 1; }
+.rc-auth-panel .rc-brand { color: #fff; }
+.rc-auth-panel .rc-mark { background: rgba(255,255,255,.14); border: 1px solid rgba(255,255,255,.25); box-shadow: none; }
+.rc-auth-panel h2 { font-family: "Fraunces", Georgia, serif; font-weight: 500; color: #fff; font-size: 2.2rem;
+  line-height: 1.15; margin: 2.5rem 0 .8rem; }
+.rc-auth-panel h2 em { color: var(--glow); font-style: italic; }
+.rc-auth-panel p.lead { color: rgba(233,245,242,.8); font-size: 1rem; margin: 0 0 1.8rem; max-width: 30ch; }
+.rc-feature { display: flex; gap: .8rem; align-items: flex-start; margin: 0 0 1rem; }
+.rc-feature i { flex: none; width: 30px; height: 30px; border-radius: 9px; display: grid; place-items: center;
+  font-style: normal; background: rgba(255,255,255,.1); border: 1px solid rgba(255,255,255,.16); font-size: 14px; }
+.rc-feature b { display: block; color: #fff; font-weight: 600; font-size: .92rem; }
+.rc-feature span { color: rgba(233,245,242,.72); font-size: .84rem; }
+.rc-auth-foot { font-size: .76rem; color: rgba(233,245,242,.55); }
+.rc-auth-head h3 { font-family: "Fraunces", Georgia, serif; font-weight: 500; font-size: 1.9rem; margin: .6rem 0 .25rem; }
+.rc-auth-head p { color: var(--muted); margin: 0 0 1.1rem; }
+.rc-fine { text-align: center; font-size: .76rem; color: var(--faint); margin-top: .9rem; }
+
+@keyframes rc-rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+@media (max-width: 900px) { .rc-auth-panel { min-height: auto; } .rc-auth-panel h2 { margin-top: 1.4rem; font-size: 1.8rem; } }
+</style>
+"""
+
+
+def inject_css() -> None:
+    st.html(APP_CSS)
+
+
+def _initials(name: str) -> str:
+    parts = [p for p in re.split(r"\s+", (name or "").strip()) if p]
+    return ("".join(p[0] for p in parts[:2]) or "?").upper()
+
+
+def _esc(text: Any) -> str:
+    import html as _html
+    return _html.escape(str(text or ""), quote=True)
 
 st.set_page_config(
     page_title=f"{APP_TITLE} | {APP_SUBTITLE}", page_icon=":material/description:",
@@ -235,32 +405,64 @@ def save_memory_preference() -> None:
 def render_auth() -> None:
     """Render account forms without importing embedding or model resources."""
     with st.container(horizontal_alignment="center"):
-        with st.container(width=480):
-            st.title(APP_TITLE)
-            st.caption(APP_SUBTITLE)
-            mode = st.segmented_control("Account", ["Login", "Register"], default="Login")
-            if mode == "Register":
-                with st.form("register_form"):
-                    name = st.text_input("Name")
-                    email = st.text_input("Email")
-                    phone = st.text_input("Phone number")
-                    password = st.text_input("Password", type="password")
-                    submitted = st.form_submit_button("Create account", use_container_width=True)
-                if submitted:
-                    ok, message = register_user(name, email, phone, password)
-                    (st.success if ok else st.error)(message)
-            else:
-                with st.form("login_form"):
-                    email = st.text_input("Email")
-                    password = st.text_input("Password", type="password")
-                    submitted = st.form_submit_button("Sign in", use_container_width=True)
-                if submitted:
-                    user, problem = login(email, password)
-                    if user:
-                        st.session_state.auth_user = user
-                        st.session_state.memory_enabled = user["memory_enabled"]
-                        st.rerun()
-                    st.error(problem)
+        with st.container(width=1060):
+            st.space("small")
+            panel, form_column = st.columns([1.05, 1], gap="large", vertical_alignment="center")
+            with panel:
+                st.html(f"""
+                <div class="rc-auth-panel">
+                  <div>
+                    <div class="rc-brand"><div class="rc-mark">✦</div><div>{BRAND}<small>{APP_TITLE}</small></div></div>
+                    <h2>Your career,<br><em>sharply</em> told.</h2>
+                    <p class="lead">An AI copilot that reads your resume, remembers your goals,
+                      and helps you land the next role.</p>
+                    <div class="rc-feature"><i>◎</i><div><b>Grounded resume review</b>
+                      <span>Answers cite the pages of the PDF you attach.</span></div></div>
+                    <div class="rc-feature"><i>∞</i><div><b>Memory across chats</b>
+                      <span>Learns your role, skills and goals. Edit or erase any time.</span></div></div>
+                    <div class="rc-feature"><i>⛨</i><div><b>Guarded by design</b>
+                      <span>Injection checks, secret redaction and safety screening.</span></div></div>
+                  </div>
+                  <div class="rc-auth-foot">Groq · LangGraph · FAISS · LangSmith</div>
+                </div>""")
+            with form_column:
+                mode = st.segmented_control("Account", ["Login", "Register"], default="Login",
+                                            label_visibility="collapsed")
+                registering = mode == "Register"
+                st.html(f"""<div class="rc-auth-head"><h3>{'Create your account' if registering else 'Welcome back'}</h3>
+                    <p>{'Start a smarter job search in under a minute.' if registering
+                        else 'Sign in to pick up where you left off.'}</p></div>""")
+                if registering:
+                    render_register_form()
+                else:
+                    render_login_form()
+                st.html('<div class="rc-fine">Passwords are hashed with PBKDF2 · your data stays in your account</div>')
+
+
+def render_register_form() -> None:
+    with st.form("register_form", border=False):
+        name = st.text_input("Name", placeholder="Asha Patel")
+        email = st.text_input("Email", placeholder="you@example.com")
+        phone = st.text_input("Phone number", placeholder="+91 98765 43210")
+        password = st.text_input("Password", type="password", placeholder="At least 8 characters")
+        submitted = st.form_submit_button("Create account", use_container_width=True, type="primary")
+    if submitted:
+        ok, message = register_user(name, email, phone, password)
+        (st.success if ok else st.error)(message, icon=":material/check_circle:" if ok else ":material/error:")
+
+
+def render_login_form() -> None:
+    with st.form("login_form", border=False):
+        email = st.text_input("Email", placeholder="you@example.com")
+        password = st.text_input("Password", type="password", placeholder="Your password")
+        submitted = st.form_submit_button("Sign in", use_container_width=True, type="primary")
+    if submitted:
+        user, problem = login(email, password)
+        if user:
+            st.session_state.auth_user = user
+            st.session_state.memory_enabled = user["memory_enabled"]
+            st.rerun()
+        st.error(problem, icon=":material/error:")
 
 
 def user_thread_prefix(user_id: int) -> str:
@@ -382,8 +584,9 @@ def render_sources(sources: list[dict[str, Any]]) -> None:
 
 def render_sidebar(user: dict[str, Any]) -> None:
     with st.sidebar:
-        st.header(APP_TITLE)
-        st.caption(user["name"])
+        st.html(f"""<div class="rc-brand"><div class="rc-mark">✦</div><div>{BRAND}<small>{APP_SUBTITLE}</small></div></div>
+            <div class="rc-user"><div class="rc-avatar">{_esc(_initials(user["name"]))}</div>
+            <div><b>{_esc(user["name"])}</b><span>{_esc(user.get("email", ""))}</span></div></div>""")
         if st.button("New conversation", icon=":material/add:", use_container_width=True, type="primary"):
             reset_chat(user["id"])
             st.rerun()
@@ -402,13 +605,13 @@ def render_sidebar(user: dict[str, Any]) -> None:
             st.caption("Messages pass input and output safety checks. PDF indexes are saved per chat; "
                        "on hosts with ephemeral storage they may need re-uploading after a redeploy.")
         st.divider()
-        heading, refresh = st.columns([4, 1])
-        heading.subheader("History")
-        if refresh.button("", icon=":material/sync:", help="Refresh history"):
+        heading, refresh = st.columns([4, 1], vertical_alignment="center")
+        heading.html('<div class="rc-label">Recent chats</div>')
+        if refresh.button("", icon=":material/sync:", help="Refresh history", type="tertiary"):
             sync_threads(user["id"], force=True)
         for thread_id in reversed(st.session_state.chat_thread):
             if st.button(get_thread_title(thread_id), key=f"thread_{thread_id}",
-                         use_container_width=True,
+                         use_container_width=True, icon=":material/chat_bubble:",
                          type="primary" if thread_id == st.session_state.thread_id else "secondary"):
                 select_thread(thread_id)
                 st.rerun()
@@ -684,6 +887,19 @@ def render_composer(thread_id: str, *, disabled: bool = False) -> Any:
     )
 
 
+def doc_chip_html(doc: dict[str, Any] | None) -> str:
+    memory_on = st.session_state.get("memory_enabled") is True
+    if doc:
+        pdf = (f'<span class="rc-chip on"><span class="rc-dot"></span>{_esc(doc.get("filename", "PDF"))}'
+               f' · {_esc(doc.get("documents", "?"))} pages</span>')
+    else:
+        pdf = '<span class="rc-chip"><span class="rc-dot"></span>No PDF attached</span>'
+    memory = (f'<span class="rc-chip{" on" if memory_on else ""}"><span class="rc-dot"></span>'
+              f'Memory {"on" if memory_on else "off"}</span>')
+    return (f'<div class="rc-topbar"><div class="rc-brand"><div class="rc-mark">✦</div><div>{BRAND}</div></div>'
+            f'<div style="display:flex;gap:.5rem;flex-wrap:wrap">{pdf}{memory}</div></div>')
+
+
 def render_chat() -> None:
     """Center the empty composer and pin it below an active conversation."""
     thread_id = st.session_state.thread_id
@@ -692,16 +908,17 @@ def render_chat() -> None:
     submission = None
     with st.container(horizontal_alignment="center"):
         with st.container(width=900):
-            st.title(APP_TITLE)
-            st.caption(APP_SUBTITLE)
             doc = document_info(thread_id)
             doc_status = st.empty()
-            doc_status.caption(f"{doc['filename']} | {doc['documents']} pages" if doc else "No PDF attached")
+            doc_status.html(doc_chip_html(doc))
             welcome = st.empty()
             if not had_history:
+                first_name = _esc((st.session_state.auth_user.get("name") or "there").split()[0])
                 with welcome.container():
-                    with st.container(height=420, border=False, vertical_alignment="center"):
-                        st.subheader("What would you like to work on?")
+                    with st.container(height=470, border=False, vertical_alignment="center"):
+                        st.html(f"""<div class="rc-hero"><h1>Hi {first_name}, let's make your
+                            resume <em>unmissable</em>.</h1>
+                            <p>Attach a PDF with the paperclip, or ask anything about your career.</p></div>""")
                         submission = render_composer(thread_id)
                         for index, column in enumerate(st.columns(2)):
                             with column:
@@ -709,7 +926,7 @@ def render_chat() -> None:
                                     if st.button(prompt, use_container_width=True):
                                         st.session_state.pending_prompt = prompt
             for index, message in enumerate(history):
-                with st.chat_message(message["role"]):
+                with st.chat_message(message["role"], avatar=AVATARS.get(message["role"])):
                     st.markdown(message["content"])
                     if message["role"] == "assistant":
                         render_answer_details(message, allow_retry=index == len(history) - 1)
@@ -723,7 +940,7 @@ def render_chat() -> None:
             turn.warning("This response has no pending model step to retry. Start a new conversation if needed.")
             return
         with turn:
-            with st.chat_message("assistant"):
+            with st.chat_message("assistant", avatar=AVATARS["assistant"]):
                 answer = stream_answer("", thread_id, resume=True)
                 render_answer_details(answer)
         history[-1] = answer
@@ -746,7 +963,7 @@ def render_chat() -> None:
             turn.error("Could not read this PDF. Use an unencrypted PDF with selectable text and try again.")
             return
         doc = st.session_state.ingested_docs[thread_id]
-        doc_status.caption(f"{doc['filename']} | {doc['documents']} pages")
+        doc_status.html(doc_chip_html(doc))
         text = text or "Please review the uploaded PDF and answer questions based on it."
     if not text:
         turn.info("Enter a message or attach a PDF.")
@@ -759,9 +976,9 @@ def render_chat() -> None:
     welcome.empty()
     history.append({"role": "user", "content": text})
     with turn:
-        with st.chat_message("user"):
+        with st.chat_message("user", avatar=AVATARS["user"]):
             st.markdown(text)
-        with st.chat_message("assistant"):
+        with st.chat_message("assistant", avatar=AVATARS["assistant"]):
             answer = stream_answer(text, thread_id)
             render_answer_details(answer)
     if answer.get("redacted_input"):
@@ -777,6 +994,7 @@ def render_chat() -> None:
 def main() -> None:
     """Authenticate, restore user state, then render the native chat interface."""
     global backend
+    inject_css()
     init_auth_db()
     if not st.session_state.get("auth_user"):
         render_auth()
