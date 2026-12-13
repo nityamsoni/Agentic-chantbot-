@@ -2,7 +2,27 @@
 
 Updated: 2026-12-12.
 
-## Latest Update: Hybrid PDF Search, Thread Summaries, Semantic Answer Cache (2026-12-13)
+## Latest Update: Data Analysis, Answer Feedback, Quality Evals + CI (2026-12-13)
+
+- `data_analysis.py` + `sandbox_runner.py`: CSV/TSV/XLSX upload -> `DatasetStore` (Parquet per
+  thread) -> schema in system prompt -> `analyze_data(code)` (content_and_artifact) runs pandas
+  in a child process: AST rules, `python -I`, empty env, temp cwd, timeout, Linux rlimits (memory
+  limit applied after imports, since pyarrow reserves address space), sockets/open disabled,
+  allowlisted builtins. Artifact `{kind: "table", columns, rows, chart, code}` rendered by
+  `render_table` (frontend). `tool_gate` allows code args up to MAX_CODE_CHARS. Model router:
+  `has_data` -> smart. Spreadsheet chats are excluded from the semantic cache. Added `openpyxl`.
+- `feedback.py`: `FeedbackStore` (own SQLite at FEEDBACK_DB_PATH) + `send_to_langsmith`
+  (background, key `user_thumbs`). Frontend passes `run_id` (uuid) in the stream config,
+  then `record_answer` links the saved AI message id to it; `render_feedback` uses `st.feedback`
+  with key `fb_<message_id>` (AppTest cannot click it; verified via session state + live LangSmith).
+- `run_evals.py` + `evals/cases.jsonl` (22): deterministic checks + gpt-oss-20b judge;
+  `--langsmith` syncs dataset `copilot-evals` and records an experiment; `--export-feedback`.
+  Reports in `evals/reports/` (gitignored). Live baseline 21-22/22 (flaky: calc-expression, 20b skips the calculator).
+- `.github/workflows/ci.yml`: unit tests on push/PR; evals on dispatch / weekly / push when
+  `vars.EVALS_ON_PUSH == 'true'` (needs `GROQ_API_KEY` secret; LangSmith optional).
+- Tests: `test_data_feedback.py` (13). Full suite 123 OK.
+
+## Earlier Update: Hybrid PDF Search, Thread Summaries, Semantic Answer Cache (2026-12-13)
 
 - `rag_store.py`: retrieval = BM25 (in-memory from saved chunks) + FAISS vector -> RRF ->
   cross-encoder rerank (`RAG_RERANKER`, lazy, warmed on upload, falls back to the fused order

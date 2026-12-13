@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      category:
+        description: "Eval categories (comma-separated, empty = all)"
+        required: false
+        default: ""
+      langsmith:
+        description: "Record a LangSmith experiment"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "30 3 * * 1"  # weekly evals, Monday 03:30 UTC
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Unit tests (no network, no API keys)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: Install dependencies (CPU-only torch)
+        run: |
+          python -m pip install --upgrade pip
+          pip install --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.txt
+      - name: Run tests
+        env:
+          LANGSMITH_TRACING: "false"
+        run: >
+          python -m unittest test_rag_summary_cache test_data_feedback test_research_routing
+          test_agent_tools test_frontend test_memory test_backend
+
+  evals:
+    name: Quality evals (real Groq models)
+    needs: tests
+    # Evals spend free-tier quota, so they run on demand, weekly, or on push when the
+    # repository variable EVALS_ON_PUSH is "true".
+    if: >
+      github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' ||
+      (github.event_name == 'push' && vars.EVALS_ON_PUSH == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      LANGSMITH_API_KEY: ${{ secrets.LANGSMITH_API_KEY }}
+      LANGSMITH_TRACING: ${{ secrets.LANGSMITH_API_KEY != '' && 'true' || 'false' }}
+      LANGSMITH_PROJECT: copilot-evals
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: Install dependencies (CPU-only torch)
+        run: |
+          python -m pip install --upgrade pip
+          pip install --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.txt
+      - name: Run evals
+        env:
+          EVAL_CATEGORY: ${{ inputs.category }}
+          EVAL_LANGSMITH: ${{ inputs.langsmith }}
+        run: |
+          if [ -z "$GROQ_API_KEY" ]; then
+            echo "::warning::GROQ_API_KEY secret is not set; skipping evals."
+            exit 0
+          fi
+          args=(--min-pass 0.8)
+          if [ -n "$EVAL_CATEGORY" ]; then args+=(--category "$EVAL_CATEGORY"); fi
+          if [ "$EVAL_LANGSMITH" = "true" ] && [ -n "$LANGSMITH_API_KEY" ]; then args+=(--langsmith); fi
+          python run_evals.py "${args[@]}"
+      - name: Upload eval report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-report
+          path: evals/reports/
+          if-no-files-found: ignore

@@ -69,6 +69,8 @@ from agent_tools import (
 from deep_research import (
     ResearchSettings, as_report_message, make_plan, merge_notes, research_question, write_report,
 )
+import data_analysis
+from data_analysis import MAX_CODE_CHARS, analyze_data, dataset_prompt
 from conversation_summary import SummarySettings, plan_fold, summarise_turns, summary_message, unsummarised
 from guardrails import Guardrails, get_guardrails
 from model_router import choose_tier
@@ -176,14 +178,18 @@ Style: clear, well-structured Markdown. Be concise unless the user asks for dept
 $$...$$ (never \\( \\) or \\[ \\]); escape a literal dollar sign as \\$."""
 
 
-def build_system_prompt(document: Optional[dict[str, Any]], *, tool_budget_reached: bool = False) -> str:
+def build_system_prompt(document: Optional[dict[str, Any]], *, tool_budget_reached: bool = False,
+                        dataset: Optional[dict[str, Any]] = None) -> str:
     parts = [BASE_PROMPT.format(canary=guard().canary), f"Today's date: {date.today().isoformat()}."]
     if document:
         parts.append(f"Attached document for this chat: \"{document.get('filename', 'PDF')}\" "
                      f"({document.get('documents', '?')} pages). Use rag_tool for questions about it.")
-    else:
+    elif not dataset:
         parts.append("No document is attached to this chat. If the user asks about their resume or a document, "
-                     "ask them to attach a PDF with the paperclip in the message box.")
+                     "ask them to attach a PDF with the paperclip in the message box. For data analysis they "
+                     "can attach a CSV or XLSX.")
+    if dataset:
+        parts.append(dataset_prompt(dataset, guard().sanitize_untrusted))
     if tool_budget_reached:
         parts.append("Tool budget for this message is used up. Answer now with the information you have.")
     return "\n\n".join(parts)
@@ -200,6 +206,23 @@ def ingest_pdf(file_bytes: bytes, thread_id: str, filename: Optional[str] = None
 
 def get_document_info(thread_id: str) -> Optional[dict[str, Any]]:
     return rag.info(str(thread_id))
+
+
+def _dataset_info(thread_id: Optional[str]) -> Optional[dict[str, Any]]:
+    try:
+        return data_analysis.DATASETS.info(thread_id)
+    except Exception as error:  # noqa: BLE001 - a broken dataset must not break chat
+        logger.warning("dataset_lookup_failed error_type=%s", type(error).__name__)
+        return None
+
+
+def ingest_dataset(file_bytes: bytes, thread_id: str, filename: Optional[str] = None) -> dict:
+    """Store a CSV/XLSX for a thread (persisted as Parquet) for the analyze_data tool."""
+    return data_analysis.DATASETS.ingest(file_bytes, str(thread_id), filename)
+
+
+def get_dataset_info(thread_id: str) -> Optional[dict[str, Any]]:
+    return data_analysis.DATASETS.info(str(thread_id))
 
 
 # ---------------------------------------------------------------------------
@@ -264,7 +287,7 @@ def save_memory(
     return summary
 
 
-TOOLS = [*AGENT_TOOLS, rag_tool]
+TOOLS = [*AGENT_TOOLS, rag_tool, analyze_data]
 TOOLS_BY_NAME = {t.name: t for t in [*TOOLS, save_memory]}
 
 
@@ -385,13 +408,16 @@ def build_graph(model: Any, *, checkpointer: Any = None, store: Optional[BaseSto
         other = "fast" if tier == "smart" else "smart"
         return with_backup(models[tier], models[other], tier)
 
-    def tools_for_turn(messages: list[BaseMessage], *, has_document: bool, memory_on: bool) -> list[str]:
+    def tools_for_turn(messages: list[BaseMessage], *, has_document: bool, memory_on: bool,
+                       has_data: bool = False) -> list[str]:
         humans = [_text(m) for m in messages if isinstance(m, HumanMessage)][-2:]
         start = _last_human_index(messages)
         used = tuple(call["name"] for m in messages[(start or 0):] if isinstance(m, AIMessage) for call in m.tool_calls)
         names = route_tools("\n".join(humans), used=used)
         if has_document:
             names.append("rag_tool")
+        if has_data:
+            names.append("analyze_data")
         if memory_on and not auto_memory:
             names.append("save_memory")
         return names
@@ -435,11 +461,14 @@ def build_graph(model: Any, *, checkpointer: Any = None, store: Optional[BaseSto
         except Exception as error:  # noqa: BLE001
             logger.warning("document_lookup_failed error_type=%s", type(error).__name__)
             document = None
-        system = SystemMessage(content=build_system_prompt(document, tool_budget_reached=budget_reached))
+        dataset = _dataset_info(thread_id)
+        system = SystemMessage(content=build_system_prompt(document, tool_budget_reached=budget_reached,
+                                                           dataset=dataset))
         last_human = next((_text(m) for m in reversed(messages) if isinstance(m, HumanMessage)), "")
         tier = "smart" if fast_model is None else choose_tier(
-            last_human, has_document=bool(document), mode=str(settings_cfg.get("model_mode") or "auto"))
-        routed = tools_for_turn(messages, has_document=bool(document), memory_on=memory_on)
+            last_human, has_document=bool(document), has_data=bool(dataset),
+            mode=str(settings_cfg.get("model_mode") or "auto"))
+        routed = tools_for_turn(messages, has_document=bool(document), memory_on=memory_on, has_data=bool(dataset))
         active = raw_model(tier) if budget_reached else bound_model(routed, tier)
         background = summary_message(summary)
         prompt = [system, *([background] if background else []), *context]
@@ -515,7 +544,7 @@ def build_graph(model: Any, *, checkpointer: Any = None, store: Optional[BaseSto
         if not question_eligible(question, has_history=has_history, settings=answer_cache.settings):
             return "", ""
         try:
-            if documents.info(configurable.get("thread_id")):
+            if documents.info(configurable.get("thread_id")) or _dataset_info(configurable.get("thread_id")):
                 return "", ""  # answers about an attached PDF are specific to this chat
         except Exception:  # noqa: BLE001
             return "", ""
@@ -604,7 +633,8 @@ def build_graph(model: Any, *, checkpointer: Any = None, store: Optional[BaseSto
             name, signature = call["name"], call_signature(call)
             if name not in allowed_tools:
                 reason = f"Unknown tool '{name}'."
-            elif len(json.dumps(call.get("args") or {}, default=str)) > MAX_TOOL_ARGS_CHARS:
+            elif len(json.dumps(call.get("args") or {}, default=str)) > (
+                    MAX_CODE_CHARS + 200 if name == "analyze_data" else MAX_TOOL_ARGS_CHARS):
                 reason = "Tool arguments are too large."
             elif signature in seen:
                 reason = "Duplicate call: this exact call already ran in this turn. Use its result."

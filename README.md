@@ -86,10 +86,10 @@ is retained, not replaced with a production identity provider.
 ## Test
 
 ```powershell
-.\myenv\Scripts\python.exe -m unittest test_rag_summary_cache test_research_routing test_agent_tools test_frontend test_memory test_backend -v
+.\myenv\Scripts\python.exe -m unittest test_data_feedback test_rag_summary_cache test_research_routing test_agent_tools test_frontend test_memory test_backend -v
 ```
 
-110 tests, no network calls, no model downloads. Tests always use temporary
+123 tests, no network calls, no model downloads. Tests always use temporary
 databases (`AUTH_DB_PATH`, temp dirs) and assert they never touch the real `auth.db`.
 
 - `test_backend.py`: guardrails (redaction, heuristics, classifier verdicts,
@@ -97,6 +97,10 @@ databases (`AUTH_DB_PATH`, temp dirs) and assert they never touch the real `auth
   persisted RAG (real FAISS + pypdf, fake embeddings), and the compiled graph
   (blocked input never reaches the model, RAG round trip, tool-round cap,
   output-guard rewrite in the checkpoint, cross-thread memory, tool validation).
+- `test_data_feedback.py`: sandbox code rules (imports, dunders, file/network/eval APIs
+  rejected), CSV/XLSX parsing and persistence, the real sandbox process (table, chart,
+  error, timeout), `analyze_data` in the graph, feedback storage/redaction/LangSmith
+  hand-off, and the eval scorer.
 - `test_rag_summary_cache.py`: BM25 tokens and ranking, RRF, keyword search finding
   what vectors miss, reranker reordering and fallback, semantic cache hits/scopes/
   numbers/negation/expiry/eligibility, cache in the graph (hit skips the model, live
@@ -115,6 +119,63 @@ databases (`AUTH_DB_PATH`, temp dirs) and assert they never touch the real `auth
 - `test_frontend.py`: auth (password policy, lockout, legacy hash upgrade),
   persisted memory toggle, guard UI events, per-user rate limit, streaming,
   sources, composer layout, rate-limit retry, storage errors.
+
+## Quality Evals And CI
+
+`run_evals.py` runs `evals/cases.jsonl` (22 cases: routing, tools, approval, guardrails, RAG,
+data analysis) through the real graph with temporary stores, and scores each answer.
+It works on free tiers:
+
+- Most checks are deterministic and free: tool chosen, model tier, blocked, approval asked,
+  chart produced, required / forbidden text (Unicode dashes and thousands commas normalised).
+- Quality and refusal checks use the free Groq `gpt-oss-20b` as judge (`--no-judge` skips them).
+- `--langsmith` syncs the cases to the LangSmith dataset `copilot-evals` (free Developer plan)
+  and records an experiment, so runs can be compared side by side in the LangSmith UI.
+
+```powershell
+.\myenv\Scripts\python.exe run_evals.py                      # all cases, report in evals/reports/
+.\myenv\Scripts\python.exe run_evals.py --category data,rag  # subset
+.\myenv\Scripts\python.exe run_evals.py --langsmith          # also a LangSmith experiment
+.\myenv\Scripts\python.exe run_evals.py --export-feedback    # 👎 answers -> evals/feedback_cases.jsonl
+```
+
+It exits with code 1 below `--min-pass` (0.8). Baseline on 2026-12-13: 21-22/22 (gpt-oss-20b sometimes does simple arithmetic without the calculator).
+
+`.github/workflows/ci.yml`: unit tests on every push and PR (no secrets needed). Evals run on demand
+(Actions -> CI -> Run workflow, optional categories and LangSmith), weekly on Mondays, or on every
+push when the repository variable `EVALS_ON_PUSH` is `true`. Add `GROQ_API_KEY` (and optionally
+`LANGSMITH_API_KEY`) as repository secrets.
+
+## Answer Feedback
+
+Every answer has 👍/👎 (`st.feedback`). A 👎 also offers an optional "What went wrong?" box.
+
+- Each turn gets its own LangSmith root `run_id`; the answer's message id is linked to it, so
+  feedback lands on the right trace as `user_thumbs` (score 1/0, comment). Filter by it in LangSmith.
+- Also stored locally in `FEEDBACK_DB_PATH` (default `data/feedback.db`, separate from the
+  existing databases), with question / answer / comment redacted.
+- `run_evals.py --export-feedback` turns 👎 answers into judge cases, so real failures become tests.
+
+## Data Analysis (CSV / Excel)
+
+Attach a `.csv`, `.tsv` or `.xlsx` with the paperclip. It is parsed once (numbers like `"1,200"`
+and dates are detected), limited to `DATA_MAX_MB` / `DATA_MAX_ROWS` / 200 columns, and saved per
+chat as Parquet under `DATASET_DIR`. The model sees the columns, types and three sample rows,
+and answers data questions by calling `analyze_data` with pandas code (smart tier). The UI shows
+the chart (line, bar, scatter, area), the result table and the code.
+
+The code is written by the model, so it is treated as untrusted and runs in a sandbox:
+
+1. **Static check**: no imports, no `_`-prefixed names or attributes, no file / network / eval
+   APIs (`read_*`, `to_csv`/`to_pickle`/... , `eval`, `query`, `open`, `getattr`, ...), size limits.
+   Rejected code returns a clear error that the model fixes.
+2. **Separate process**: `python -I sandbox_runner.py` with an empty environment (no API keys),
+   a temp working directory, a `DATA_SANDBOX_TIMEOUT` wall-clock limit, and on Linux CPU,
+   memory (`DATA_SANDBOX_MEMORY_MB`) and zero file-size limits.
+3. **Inside the process**: sockets and `open` are disabled before the code runs and only a small
+   set of builtins is available. Output is size-capped.
+
+Each run starts a fresh Python process (~1 s on Linux, ~4 s on Windows, mostly the pandas import).
 
 ## Architecture
 
@@ -375,6 +436,11 @@ All optional except the API key. Set them in `.env` locally or as root-level Str
 | `RAG_CANDIDATES` / `RAG_RERANK_POOL` | `20` / `12` | candidates per retriever / sent to reranker |
 | `THREAD_SUMMARY` | `on` | rolling summary of long threads |
 | `SUMMARY_TRIGGER_TOKENS` / `SUMMARY_KEEP_TOKENS` / `SUMMARY_MAX_CHARS` | `2500` / `1200` / `2400` | when to fold, what stays verbatim, summary size |
+| `DATASET_DIR` | `data/datasets` | saved spreadsheets (Parquet) |
+| `DATA_MAX_MB` / `DATA_MAX_ROWS` | `10` / `200000` | spreadsheet upload limits |
+| `DATA_SANDBOX_TIMEOUT` / `DATA_SANDBOX_MEMORY_MB` | `20` / `1536` | sandbox limits per run |
+| `FEEDBACK_DB_PATH` | `data/feedback.db` | 👍/👎 feedback store |
+| `EVAL_DATASET` / `EVAL_SLEEP` | `copilot-evals` / `2` | LangSmith dataset name, pause between eval cases |
 | `SEMANTIC_CACHE` | `on` | semantic answer cache |
 | `SEMANTIC_CACHE_THRESHOLD` / `SEMANTIC_CACHE_TTL_HOURS` / `SEMANTIC_CACHE_MAX_PER_USER` | `0.93` / `12` / `200` | match cutoff, expiry, size |
 | `TOOL_ROUTING` | `on` | bind only relevant tools per turn |

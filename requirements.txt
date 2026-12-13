@@ -19,3 +19,4 @@ sentence-transformers>=3.0.0
 faiss-cpu>=1.8.0.post1
 ddgs>=9.0.0
 tzdata>=2024.1
+openpyxl>=3.1

@@ -79,6 +79,7 @@ class FrontendTests(unittest.TestCase):
         self.source = Path(__file__).with_name("streamlit_frontend_resumechat_feature.py").read_text(encoding="utf-8")
         self.auth_path = str(Path(self.temp.name) / "auth.db")
         env = patch.dict(os.environ, {"AUTH_DB_PATH": self.auth_path, "MEMORY_DEFAULT_ENABLED": "true",
+                                      "FEEDBACK_DB_PATH": str(Path(self.temp.name) / "feedback.db"),
                                       "USER_MESSAGES_PER_MINUTE": "100"})
         env.start()
         self.addCleanup(env.stop)

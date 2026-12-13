@@ -37,6 +37,7 @@ def _refresh_stale_modules() -> None:
 
 
 _refresh_stale_modules()
+from feedback import FeedbackStore, send_to_langsmith  # noqa: E402
 from user_memory import list_memories, list_episodes, edit_memory, delete_memory, clear_memories  # noqa: E402
 
 APP_TITLE = "Agentic RAG Chatbot"
@@ -245,7 +246,7 @@ TOOL_LABELS = {
     "web_search": "Searching the web", "news_search": "Checking the news", "fetch_url": "Reading page",
     "calculator": "Calculating", "get_stock_price": "Fetching market data", "currency_convert": "Converting currency",
     "get_weather": "Checking weather", "wikipedia_lookup": "Looking up Wikipedia", "datetime_tool": "Checking the clock",
-    "manage_notes": "Notes", "rag_tool": "Searching your PDF", "save_memory": "Saving to memory",
+    "manage_notes": "Notes", "rag_tool": "Searching your PDF", "analyze_data": "Analysing your data", "save_memory": "Saving to memory",
     "research": "Researching",
 }
 RESEARCH_PER_10_MIN = int(os.getenv("RESEARCH_PER_10_MIN", "3"))
@@ -253,7 +254,7 @@ TOOL_ICONS = {
     "research": "🔬",
     "web_search": "🔎", "news_search": "📰", "fetch_url": "🌐", "calculator": "🧮", "get_stock_price": "📈",
     "currency_convert": "💱", "get_weather": "🌤️", "wikipedia_lookup": "📚", "datetime_tool": "🕒",
-    "manage_notes": "📝", "rag_tool": "📄", "save_memory": "🧠",
+    "manage_notes": "📝", "rag_tool": "📄", "analyze_data": "📊", "save_memory": "🧠",
 }
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -565,6 +566,8 @@ def extract_chart(message: ToolMessage) -> dict[str, Any] | None:
     artifact = getattr(message, "artifact", None)
     if message.name == "get_stock_price" and isinstance(artifact, dict) and len(artifact.get("history") or []) > 1:
         return artifact
+    if message.name == "analyze_data" and isinstance(artifact, dict) and artifact.get("kind") == "table":
+        return artifact
     return None
 
 
@@ -592,6 +595,7 @@ def format_messages(messages: list[BaseMessage]) -> list[dict[str, Any]]:
                          for i, q in enumerate(research.get("questions") or [])]
             if message.content:
                 formatted.append({"role": "assistant", "content": message.content, "sources": list(sources),
+                                  "message_id": message.id,
                                   "steps": list(steps), "charts": list(charts),
                                   "model": model_label(message), "research": bool(research)})
     return formatted
@@ -791,8 +795,42 @@ def document_info(thread_id: str) -> dict[str, Any] | None:
     return doc
 
 
+DATA_SUFFIXES = (".csv", ".tsv", ".xlsx")
+
+
+def dataset_info(thread_id: str) -> dict[str, Any] | None:
+    data = st.session_state.setdefault("ingested_data", {}).get(thread_id)
+    if data is None and hasattr(backend, "get_dataset_info"):
+        try:
+            data = backend.get_dataset_info(thread_id)
+        except Exception:
+            logger.exception("dataset_info_failed")
+            data = None
+        if data:
+            st.session_state.ingested_data[thread_id] = data
+    return data
+
+
+def ingest_uploaded_data(uploaded_file: Any, thread_id: str) -> None:
+    data = uploaded_file.getvalue()
+    with st.status("Loading spreadsheet...", expanded=False) as status:
+        try:
+            summary = backend.ingest_dataset(data, thread_id, uploaded_file.name)
+        except Exception as error:
+            status.update(label="Spreadsheet could not be loaded", state="error")
+            if isinstance(error, ValueError):
+                raise PdfRejected(str(error)) from None
+            raise
+        st.session_state.setdefault("ingested_data", {})[thread_id] = summary
+        status.update(label=f"Spreadsheet ready · {summary['rows']} rows, {len(summary['columns'])} columns",
+                      state="complete")
+
+
 def ingest_uploaded_file(uploaded_file: Any, thread_id: str) -> None:
     """Index changed content once per thread, not merely once per filename."""
+    if str(uploaded_file.name).lower().endswith(DATA_SUFFIXES):
+        ingest_uploaded_data(uploaded_file, thread_id)
+        return
     data = uploaded_file.getvalue()
     digest = hashlib.sha256(data).hexdigest()
     existing = st.session_state.ingested_docs.get(thread_id)
@@ -860,6 +898,7 @@ def stream_answer(user_input: str, thread_id: str, *, resume: bool = False, comm
     memory_problem = ""
     failure: dict[str, Any] = {}
     guard: dict[str, Any] = {}
+    run_id = str(uuid.uuid4())  # root trace id, so feedback can be attached to this answer in LangSmith
     status = st.status("Thinking..." if resume or command is not None else "Checking message...", expanded=False)
     with status:
         steps_box = st.empty()
@@ -870,7 +909,7 @@ def stream_answer(user_input: str, thread_id: str, *, resume: bool = False, comm
         graph_input = command if command is not None else (
             None if resume else {"messages": [HumanMessage(content=user_input)]})
         for mode, event in backend.chatbot.stream(
-            graph_input, config=build_config(thread_id), stream_mode=["messages", "updates"],
+            graph_input, config={**build_config(thread_id), "run_id": run_id}, stream_mode=["messages", "updates"],
         ):
             if mode == "updates":
                 for node, update in event.items():
@@ -1029,16 +1068,84 @@ def stream_answer(user_input: str, thread_id: str, *, resume: bool = False, comm
                                     "research": any(step["name"] == "research" for step in steps)}
     if approval:
         result_extra["approval"] = approval
+    elif answer_parts and not error and not guard.get("blocked"):
+        result_extra.update(record_answer(thread_id, run_id, user_input, "".join(answer_parts), model_info["label"]))
     return {**result_extra, "role": "assistant", "content": "".join(answer_parts), "sources": sources,
             "timing": {"first_token": first_token, "total": total}, "error": error,
             "memory_saved": memory_saved, "memory_problem": memory_problem,
             "guard_blocked": bool(guard.get("blocked")), "redacted_input": guard.get("redacted"), **failure}
 
 
+@st.cache_resource
+def get_feedback_store() -> FeedbackStore:
+    return FeedbackStore()
+
+
+def record_answer(thread_id: str, run_id: str, question: str, answer: str, model: str) -> dict[str, Any]:
+    """Link the saved answer message to its trace so a later 👍/👎 reaches the right run."""
+    try:
+        messages = backend.chatbot.get_state(build_config(thread_id)).values.get("messages", [])
+        last = next((m for m in reversed(messages) if isinstance(m, AIMessage) and m.content), None)
+        if last is None or not last.id:
+            return {}
+        user = st.session_state.get("auth_user") or {}
+        get_feedback_store().record_turn(thread_id, last.id, run_id=run_id, user_id=str(user.get("id", "")),
+                                         question=question, answer=answer, model=model)
+        return {"message_id": last.id, "run_id": run_id}
+    except Exception:  # noqa: BLE001 - feedback bookkeeping must never break a turn
+        logger.warning("feedback_record_failed", exc_info=True)
+        return {}
+
+
+def on_feedback(thread_id: str, message_id: str, question: str, answer: str, model: str) -> None:
+    score = st.session_state.get(f"fb_{message_id}")
+    if score is None:
+        return
+    try:
+        user = st.session_state.get("auth_user") or {}
+        saved = get_feedback_store().rate(thread_id, message_id, int(score), user_id=str(user.get("id", "")),
+                                          question=question, answer=answer, model=model)
+        send_to_langsmith(saved.get("run_id"), int(score))
+        st.toast("Thanks for the feedback" if score else "Thanks. Tell us what went wrong below (optional).")
+    except Exception:  # noqa: BLE001
+        logger.warning("feedback_save_failed", exc_info=True)
+
+
+def render_feedback(message: dict[str, Any], question: str = "") -> None:
+    message_id = message.get("message_id")
+    if not message_id or not message.get("content") or message.get("error") or message.get("approval"):
+        return
+    thread_id = st.session_state.thread_id
+    key = f"fb_{message_id}"
+    if key not in st.session_state:
+        try:
+            existing = get_feedback_store().get(thread_id, message_id)
+        except Exception:  # noqa: BLE001
+            existing = None
+        if existing and existing.get("score") is not None:
+            st.session_state[key] = int(existing["score"])
+    args = (thread_id, message_id, question, message.get("content", ""), message.get("model", ""))
+    st.feedback("thumbs", key=key, on_change=on_feedback, args=args)
+    if st.session_state.get(key) == 0:
+        with st.form(f"fbc_{message_id}", border=False, clear_on_submit=True):
+            comment = st.text_input("What went wrong? (optional)", max_chars=500, label_visibility="collapsed",
+                                    placeholder="What went wrong? (optional)")
+            if st.form_submit_button("Send feedback") and comment.strip():
+                try:
+                    saved = get_feedback_store().rate(thread_id, message_id, 0, comment=comment)
+                    send_to_langsmith(saved.get("run_id"), 0, comment)
+                    st.toast("Feedback sent")
+                except Exception:  # noqa: BLE001
+                    logger.warning("feedback_comment_failed", exc_info=True)
+
+
 def render_charts(charts: list[dict[str, Any]]) -> None:
     import pandas as pd
 
     for chart in charts[:4]:
+        if chart.get("kind") == "table":
+            render_table(chart)
+            continue
         history = chart.get("history") or []
         frame = pd.DataFrame(history).set_index("date")
         first, last = history[0]["close"], history[-1]["close"]
@@ -1048,6 +1155,30 @@ def render_charts(charts: list[dict[str, Any]]) -> None:
                 f'<span class="{"up" if change >= 0 else "down"}">{change:+.2f}%</span></div>')
         st.line_chart(frame, y="close", height=200, color="#0F766E" if change >= 0 else "#B42318",
                       x_label="", y_label="")
+
+
+def render_table(artifact: dict[str, Any]) -> None:
+    """Result of analyze_data: optional chart, the table, and the code that produced it."""
+    import pandas as pd
+
+    frame = pd.DataFrame(artifact.get("rows") or [], columns=artifact.get("columns") or [])
+    spec = artifact.get("chart") or {}
+    if spec and not frame.empty:
+        if spec.get("title"):
+            st.markdown(f"**{_esc(spec['title'])}**")
+        draw = {"line": st.line_chart, "bar": st.bar_chart, "scatter": st.scatter_chart,
+                "area": st.area_chart}.get(spec.get("type"), st.bar_chart)
+        try:
+            draw(frame, x=spec.get("x"), y=spec.get("y"), height=280)
+        except Exception:  # noqa: BLE001 - a bad chart spec should not hide the table
+            logger.warning("chart_render_failed")
+    total = artifact.get("total_rows") or len(frame)
+    with st.expander(f"Result table · {total} rows" + (f" (first {len(frame)} shown)" if total > len(frame) else ""),
+                     expanded=not spec):
+        st.dataframe(frame, hide_index=True, width="stretch")
+    if artifact.get("code"):
+        with st.expander("Code"):
+            st.code(artifact["code"], language="python")
 
 
 def render_approval(message: dict[str, Any], *, active: bool) -> None:
@@ -1069,7 +1200,7 @@ def render_approval(message: dict[str, Any], *, active: bool) -> None:
             st.rerun()
 
 
-def render_answer_details(message: dict[str, Any], *, allow_retry: bool = False) -> None:
+def render_answer_details(message: dict[str, Any], *, allow_retry: bool = False, question: str = "") -> None:
     if message.get("charts"):
         render_charts(message["charts"])
     if message.get("approval"):
@@ -1096,6 +1227,7 @@ def render_answer_details(message: dict[str, Any], *, allow_retry: bool = False)
             st.code(message["content"], language=None, wrap_lines=True)
     if message.get("model"):
         st.caption(message["model"])
+    render_feedback(message, question)
     if st.session_state.get("show_timings") and message.get("timing"):
         timing = message["timing"]
         first = timing["first_token"]
@@ -1106,18 +1238,24 @@ def render_answer_details(message: dict[str, Any], *, allow_retry: bool = False)
 def render_composer(thread_id: str, *, disabled: bool = False) -> Any:
     """Render one PDF-enabled composer in the caller's layout context."""
     return st.chat_input(
-        "Ask a question or attach a PDF", accept_file=True, file_type=["pdf"],
+        "Ask a question or attach a PDF, CSV or Excel file", accept_file=True,
+        file_type=["pdf", "csv", "tsv", "xlsx"],
         key=f"input_{thread_id}", disabled=disabled,
     )
 
 
-def doc_chip_html(doc: dict[str, Any] | None) -> str:
+def doc_chip_html(doc: dict[str, Any] | None, data: dict[str, Any] | None = None) -> str:
     memory_on = st.session_state.get("memory_enabled") is True
     if doc:
         pdf = (f'<span class="rc-chip on"><span class="rc-dot"></span>{_esc(doc.get("filename", "PDF"))}'
                f' · {_esc(doc.get("documents", "?"))} pages</span>')
+    elif not data:
+        pdf = '<span class="rc-chip"><span class="rc-dot"></span>No file attached</span>'
     else:
-        pdf = '<span class="rc-chip"><span class="rc-dot"></span>No PDF attached</span>'
+        pdf = ""
+    if data:
+        pdf += (f'<span class="rc-chip on"><span class="rc-dot"></span>📊 {_esc(data.get("filename", "data"))}'
+                f' · {_esc(data.get("rows", "?"))} rows</span>')
     memory = (f'<span class="rc-chip{" on" if memory_on else ""}"><span class="rc-dot"></span>'
               f'Memory {"on" if memory_on else "off"}</span>')
     return (f'<div class="rc-topbar"><div class="rc-brand"><div class="rc-mark">✦</div><div>{BRAND}</div></div>'
@@ -1134,7 +1272,7 @@ def render_chat() -> None:
         with st.container(width=900):
             doc = document_info(thread_id)
             doc_status = st.empty()
-            doc_status.html(doc_chip_html(doc))
+            doc_status.html(doc_chip_html(doc, dataset_info(thread_id)))
             st.toggle("🔬 Deep research", key="research_mode",
                       help="Plans sub-questions, researches them in parallel on the web, reads the top pages "
                            "and writes a cited report. Slower and uses more quota.")
@@ -1157,7 +1295,9 @@ def render_chat() -> None:
                     if message["content"]:
                         st.markdown(message["content"])
                     if message["role"] == "assistant":
-                        render_answer_details(message, allow_retry=index == len(history) - 1)
+                        previous = history[index - 1] if index else {}
+                        render_answer_details(message, allow_retry=index == len(history) - 1,
+                                              question=previous.get("content", "") if previous.get("role") == "user" else "")
             turn = st.container()
     if had_history:
         waiting = history[-1].get("error_kind") == "rate_limit" or bool(history[-1].get("approval"))
@@ -1203,9 +1343,11 @@ def render_chat() -> None:
             logger.exception("pdf_ingestion_failed")
             turn.error("Could not read this PDF. Use an unencrypted PDF with selectable text and try again.")
             return
-        doc = st.session_state.ingested_docs[thread_id]
-        doc_status.html(doc_chip_html(doc))
-        text = text or "Please review the uploaded PDF and answer questions based on it."
+        doc = st.session_state.ingested_docs.get(thread_id)
+        doc_status.html(doc_chip_html(doc, dataset_info(thread_id)))
+        is_data = str(files[0].name).lower().endswith(DATA_SUFFIXES)
+        text = text or ("Give me a quick overview of this spreadsheet: what it contains, key totals and anything notable."
+                        if is_data else "Please review the uploaded PDF and answer questions based on it.")
     if not text:
         turn.info("Enter a message or attach a PDF.")
         return
@@ -1227,7 +1369,7 @@ def render_chat() -> None:
             st.markdown(text)
         with st.chat_message("assistant", avatar=AVATARS["assistant"]):
             answer = stream_answer(text, thread_id)
-            render_answer_details(answer, allow_retry=bool(answer.get("approval")))
+            render_answer_details(answer, allow_retry=bool(answer.get("approval")), question=text)
     if answer.get("redacted_input"):
         history[-1]["content"] = answer["redacted_input"]
         st.session_state.memory_notice = "Sensitive values in your message were redacted"
@@ -1254,7 +1396,7 @@ def main() -> None:
         st.error("Could not start the assistant. Check GROQ_API_KEY and the installed dependencies.")
         return
     user = st.session_state.auth_user
-    for key, default in {"chat_thread": [], "thread_titles": {}, "ingested_docs": {},
+    for key, default in {"chat_thread": [], "thread_titles": {}, "ingested_docs": {}, "ingested_data": {},
                          "message_history": [], "show_timings": False,
                          "memory_enabled": user.get("memory_enabled", MEMORY_DEFAULT_ENABLED) is True}.items():
         st.session_state.setdefault(key, default)

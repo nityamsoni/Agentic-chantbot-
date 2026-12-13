@@ -29,7 +29,7 @@ def routing_enabled() -> bool:
     return os.getenv("MODEL_ROUTING", "on").strip().lower() not in {"0", "off", "false", "no"}
 
 
-def classify(text: str, *, has_document: bool = False) -> Tier:
+def classify(text: str, *, has_document: bool = False, has_data: bool = False) -> Tier:
     """Return "smart" when the message needs reasoning, writing, code or document work."""
     text = (text or "").strip()
     if not text:
@@ -38,16 +38,18 @@ def classify(text: str, *, has_document: bool = False) -> Tier:
         return "smart"
     if _CODE.search(text) or _SMART_WORDS.search(text):
         return "smart"
+    if has_data and len(text) > 12:
+        return "smart"  # data questions mean writing pandas code: the 120b model is far more reliable
     if has_document and _DOC_WORDS.search(text):
         return "smart"
     return "fast"
 
 
-def choose_tier(text: str, *, has_document: bool = False, mode: str = "auto") -> Tier:
+def choose_tier(text: str, *, has_document: bool = False, has_data: bool = False, mode: str = "auto") -> Tier:
     """Apply the user's override (fast / smart) or classify automatically."""
     mode = (mode or "auto").strip().lower()
     if mode in {"fast", "smart"}:
         return mode  # type: ignore[return-value]
     if not routing_enabled():
         return "smart"
-    return classify(text, has_document=has_document)
+    return classify(text, has_document=has_document, has_data=has_data)

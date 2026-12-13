@@ -20,3 +20,6 @@ auth.db
 *.db-shm
 *.db-journal
 .streamlit/secrets.toml
+
+# Eval run reports (regenerated each run)
+evals/reports/
